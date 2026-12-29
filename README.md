@@ -11,7 +11,7 @@ This plugin exposes a web search capability as an OpenCode custom tool, so your 
 
 | OpenCode | Install | Configure |
 | --- | --- | --- |
-| 1.x (>= 1.18.29) | `file:///…/opencode-websearch-cited/index.ts` in `plugin` | `provider.<id>.options.websearch_cited.model` |
+| [1.x (>= 1.18.29)](https://opencode.ai/docs/build/plugins/migrate-v1) | `file:///…/opencode-websearch-cited/index.ts` in `plugin` | `provider.<id>.options.websearch_cited.model` |
 | 2.x | `bun install && bun run build`, then the directory in `plugins[].package` | `plugins[].options` (`provider`, `model`, `openai`) |
 
 ---
@@ -93,7 +93,9 @@ Configure on V2 via plugin options (V2 has no global config hook; plugin options
 - `model` (required)
 - `openai` (optional): `reasoningEffort`, `reasoningSummary`, `textVerbosity`, `store`, `include`
 
-Credentials on V2 come from OpenCode integrations (`opencode auth login` / connect) and are read at call time; no extra auth plugins are needed.
+Configuration errors are reported the same way as on 1.x (`Unsupported provider "<name>"`, `Missing websearch_cited model`) when the tool is called.
+
+Credentials on V2 come from OpenCode integrations (`opencode auth login` / connect) and are read at call time; no extra auth plugins are needed. If the host hands back a stale OAuth access token, the plugin re-resolves it once on a 401. `external` credential sources (for example environment-variable keys) are not supported, and the tool reports `Unsupported credential type "external"`.
 
 Dev note: on V2, a configured local path must name a directory. A package directory is loaded through its `package.json` `exports` (so build it first, as above); a bare directory is loaded through its `index.ts` (e.g. `./plugins/websearch-cited/` containing `index.ts`), and you can also drop a folder under `.opencode/plugins/`. A `file://.../index.ts` URL is V1-only.
 
@@ -116,7 +118,7 @@ bun run check
 bun run test
 ```
 
-`bun run ci` runs everything CI runs (lint/typecheck without auto-fix, tests + gate, build).
+`bun run ci` runs everything CI runs (lint/typecheck without auto-fix, tests + gate, build). Coverage is gated per module at 80% lines and functions by `scripts/coverage-gate.ts`, which discovers every `index.ts` and `src/**/*.ts` module itself, so an untested new module fails the gate.
 Releases are created automatically by pushing a tag `vX.Y.Z` that equals `package.json` `version`.
 Distribution is GitHub Releases only; nothing is published to npm, so a release tag plus a checkout of it is the install artifact.
 
@@ -162,6 +164,8 @@ Set a `websearch_cited` model in your OpenCode config (required, V1 only — on 
   }
 }
 ```
+
+On OpenCode 1.x the OpenAI-specific options (`reasoningEffort`, `reasoningSummary`, `textVerbosity`, `store`, `include`) live in `provider.openai.options` next to `websearch_cited`; `provider.openai.models.<model>.options` overrides them. On 2.x they go under `plugins[].options.openai` (already shown above).
 
 If you configure `websearch_cited.model` for several providers in your `opencode.json`, the plugin scans `provider` entries in order and uses the first provider that contains `options.websearch_cited.model`. **The order matters**.
 

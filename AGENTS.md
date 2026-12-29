@@ -31,8 +31,9 @@ This repository contains an OpenCode plugin that exposes a web search capability
 
 - One default export serves both hosts: OpenCode 1.x calls `server()`, OpenCode 2.x calls `setup()`; keep both entries working
 - The 2.x code imports `@opencode/plugin` as types only; the SDK is an optional peer dependency and the bundle must carry no runtime import of it
-- The 1.x auth registry lives inside `createWebsearchCitedPlugins()`; never reintroduce module-level mutable state, because tests rely on fresh registries per factory call and Bun cannot merge coverage across module instances
+- All exported 1.x plugin functions must come from one `createWebsearchCitedPlugins()` call, and the factory owns the auth registry; the token caches in `src/google.ts` are upstream module-level state kept by design
 - `src/openai.ts`, `src/openrouter.ts` and `src/google.ts` talk to the providers directly; their internal guards that are shadowed by the factory or client guards are intentional, leave them
+- Provider error bodies are truncated through `src/truncate.ts` (8 KB) before they reach the model context; OpenAI OAuth retries once on 401 after re-reading the credential
 - Releases are GitHub Releases only: push a `vX.Y.Z` tag equal to `package.json` `version`; nothing is published to npm
 
 ## Testing
