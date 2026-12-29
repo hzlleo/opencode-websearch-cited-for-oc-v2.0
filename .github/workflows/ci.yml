@@ -1,0 +1,28 @@
+name: CI
+on:
+  push:
+    branches: [main]
+    paths-ignore: ["**/*.md", "LICENSE"]
+  pull_request:
+    paths-ignore: ["**/*.md", "LICENSE"]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  ci:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+      - run: bun install --frozen-lockfile
+      - run: bun run ci
+      - name: Coverage summary
+        if: always()
+        run: |
+          if [ -f coverage/summary.md ]; then cat coverage/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
