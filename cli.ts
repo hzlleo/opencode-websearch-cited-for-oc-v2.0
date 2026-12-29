@@ -2,6 +2,7 @@ import os from "node:os";
 import path from "node:path";
 import type { Hooks as PluginHooks, PluginInput, Plugin as PluginInstance } from "@opencode-ai/plugin";
 import type { Auth as ProviderAuth } from "@opencode-ai/sdk";
+import * as indexModule from "./index";
 
 type SdkConfig = Parameters<NonNullable<PluginHooks["config"]>>[0];
 
@@ -218,8 +219,7 @@ function getPluginsFromModule(mod: unknown): PluginInstance[] {
 }
 
 async function initHooks(input: PluginInput): Promise<Hooks[]> {
-	const mod = (await import("./index")) as unknown;
-	const plugins = getPluginsFromModule(mod);
+	const plugins = getPluginsFromModule(indexModule);
 	const hooks: Hooks[] = [];
 	for (const plugin of plugins) {
 		hooks.push(await plugin(input));
@@ -312,7 +312,7 @@ async function main() {
 	const raw = await tool.execute({ query: args.query }, context);
 
 	if (args.raw) {
-		console.log(raw);
+		console.log(JSON.stringify(raw));
 		return;
 	}
 
