@@ -15,11 +15,11 @@
   "license": "Apache-2.0",
   "repository": {
     "type": "git",
-    "url": "https://github.com/ghoulr/opencode-websearch-cited"
+    "url": "git+https://github.com/hzlleo/opencode-websearch-cited-for-oc-v2.0.git"
   },
-  "homepage": "https://github.com/ghoulr/opencode-websearch-cited#readme",
+  "homepage": "https://github.com/hzlleo/opencode-websearch-cited-for-oc-v2.0#readme",
   "bugs": {
-    "url": "https://github.com/ghoulr/opencode-websearch-cited/issues"
+    "url": "https://github.com/hzlleo/opencode-websearch-cited-for-oc-v2.0/issues"
   },
   "keywords": [
     "opencode",
@@ -44,8 +44,7 @@
     "lint-staged": "^16.2.7"
   },
   "peerDependencies": {
-    "@opencode/plugin": "^2.6.7",
-    "typescript": "^5"
+    "@opencode/plugin": "^2.6.7"
   },
   "peerDependenciesMeta": {
     "@opencode/plugin": {
