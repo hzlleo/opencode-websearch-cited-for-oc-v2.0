@@ -231,18 +231,7 @@ export function createWebsearchCitedPlugins(): WebsearchCitedPluginSet {
 					description: CITED_SEARCH_TOOL_DESCRIPTION,
 					args: WEBSEARCH_ARGS,
 					async execute(args, context) {
-						const argKeys = Object.keys(args ?? {});
-						const extraKeys = argKeys.filter((key) => !WEBSEARCH_ALLOWED_KEYS.has(key));
-						if (extraKeys.length > 0) {
-							throw new Error(
-								`Unknown argument(s): ${extraKeys.join(", ")}, only ${WEBSEARCH_ALLOWED_KEYS_DESCRIPTION} supported.`
-							);
-						}
-
-						const query = args?.query?.trim();
-						if (!query) {
-							throw new Error("The 'query' parameter cannot be empty.");
-						}
+						const query = parseWebsearchQuery(args);
 
 						if (configError) {
 							throw new Error(configError);
@@ -330,35 +319,48 @@ export const WebsearchCitedPlugin: Plugin = defaultPlugins.plugin;
 export const WebsearchCitedGooglePlugin: Plugin = defaultPlugins.googlePlugin;
 export const WebsearchCitedOpenAIPlugin: Plugin = defaultPlugins.openPlugin;
 
-type V2PluginOptions = {
-	provider?: SelectedProviderID;
-	model?: string;
-	openai?: OpenAIWebsearchConfig;
+type V2WebsearchSelection = SelectedWebsearchConfig & { openai?: OpenAIWebsearchConfig };
+
+type V2Selection = {
+	selected?: V2WebsearchSelection;
+	error?: string;
 };
 
-function readV2Options(input: V2Context["options"]): V2PluginOptions {
+function readV2Options(input: V2Context["options"]): V2Selection {
 	if (!isRecord(input)) {
 		return {};
 	}
 
-	const result: V2PluginOptions = {};
+	const provider: unknown = input.provider;
+	const providerID =
+		provider === GOOGLE_PROVIDER_ID || provider === OPENAI_PROVIDER_ID || provider === OPENROUTER_PROVIDER_ID
+			? provider
+			: undefined;
 
-	const provider = input.provider;
-	if (provider === GOOGLE_PROVIDER_ID || provider === OPENAI_PROVIDER_ID || provider === OPENROUTER_PROVIDER_ID) {
-		result.provider = provider;
+	if (provider !== undefined && providerID === undefined) {
+		return { error: `Unsupported provider "${String(provider)}" for websearch_cited.` };
+	}
+
+	if (!providerID) {
+		return {};
 	}
 
 	const model = input.model;
-	if (typeof model === "string" && model.trim() !== "") {
-		result.model = model.trim();
+	if (typeof model !== "string" || model.trim() === "") {
+		return { error: "Missing websearch_cited model" };
 	}
+
+	const selected: V2WebsearchSelection = {
+		providerID,
+		model: model.trim(),
+	};
 
 	const openai = input.openai;
 	if (isRecord(openai)) {
-		result.openai = parseOpenAIFields(openai);
+		selected.openai = parseOpenAIFields(openai);
 	}
 
-	return result;
+	return { selected };
 }
 
 function toProviderAuth(value: CredentialValue): ProviderAuth {
@@ -371,30 +373,40 @@ function toProviderAuth(value: CredentialValue): ProviderAuth {
 	throw new Error(`Unsupported credential type "${value.type}" for websearch_cited. Use an API key or OAuth login.`);
 }
 
-function parseV2Query(input: unknown): string {
+function parseWebsearchQuery(input: unknown): string {
 	if (!isRecord(input) || typeof input.query !== "string") {
 		throw new Error("Invalid input: expected { query: string }.");
 	}
+
+	const extraKeys = Object.keys(input).filter((key) => !WEBSEARCH_ALLOWED_KEYS.has(key));
+	if (extraKeys.length > 0) {
+		throw new Error(
+			`Unknown argument(s): ${extraKeys.join(", ")}, only ${WEBSEARCH_ALLOWED_KEYS_DESCRIPTION} supported.`
+		);
+	}
+
 	const query = input.query.trim();
 	if (!query) {
 		throw new Error("The 'query' parameter cannot be empty.");
 	}
+
 	return query;
 }
 
 async function resolveV2GetAuth(ctx: V2Context, providerID: SelectedProviderID): Promise<GetAuth> {
 	const missing = () =>
 		new Error(`Missing auth for provider "${providerID}". Authenticate via \`opencode auth login\`.`);
-	const connection = await ctx.integration.connection.active(providerID);
-	if (!connection) {
-		throw missing();
-	}
-	const credential = await ctx.integration.connection.resolve(connection);
-	if (!credential) {
-		throw missing();
-	}
-	const auth = toProviderAuth(credential);
-	return () => Promise.resolve(auth);
+	return async () => {
+		const connection = await ctx.integration.connection.active(providerID);
+		if (!connection) {
+			throw missing();
+		}
+		const credential = await ctx.integration.connection.resolve(connection);
+		if (!credential) {
+			throw missing();
+		}
+		return toProviderAuth(credential);
+	};
 }
 
 const v2Setup: V2Plugin["setup"] = async (ctx) => {
@@ -405,25 +417,30 @@ const v2Setup: V2Plugin["setup"] = async (ctx) => {
 			description: CITED_SEARCH_TOOL_DESCRIPTION,
 			input: WEBSEARCH_INPUT_SCHEMA,
 			async execute(input, context) {
-				const query = parseV2Query(input);
+				const query = parseWebsearchQuery(input);
 
-				if (!options.provider || !options.model) {
+				if (options.error) {
+					throw new Error(options.error);
+				}
+
+				if (!options.selected) {
 					throw new Error("Missing web search model configuration.");
 				}
 
-				const getAuth = await resolveV2GetAuth(ctx, options.provider);
+				const { providerID, model, openai } = options.selected;
+				const getAuth = await resolveV2GetAuth(ctx, providerID);
 
-				if (options.provider === OPENAI_PROVIDER_ID) {
-					const client = createOpenAIWebsearchClient(options.model, options.openai ?? {});
+				if (providerID === OPENAI_PROVIDER_ID) {
+					const client = createOpenAIWebsearchClient(model, openai ?? {});
 					return { content: await client.search(query, context.signal, getAuth) };
 				}
 
-				if (options.provider === OPENROUTER_PROVIDER_ID) {
-					const client = createOpenRouterWebsearchClient(options.model);
+				if (providerID === OPENROUTER_PROVIDER_ID) {
+					const client = createOpenRouterWebsearchClient(model);
 					return { content: await client.search(query, context.signal, getAuth) };
 				}
 
-				const client = createGoogleWebsearchClient(options.model);
+				const client = createGoogleWebsearchClient(model);
 				return { content: await client.search(query, context.signal, getAuth) };
 			},
 		});

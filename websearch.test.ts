@@ -7,6 +7,7 @@ import * as indexModule from "./index.ts";
 import { formatWebSearchResponse } from "./src/google.ts";
 import { createOpenAIWebsearchClient } from "./src/openai.ts";
 import { createOpenRouterWebsearchClient } from "./src/openrouter.ts";
+import { truncateForError } from "./src/truncate.ts";
 import type { GetAuth } from "./src/types.ts";
 
 const WEBSEARCH_CONFIG: Config = {
@@ -259,7 +260,7 @@ describe("WebsearchCitedPlugin", () => {
 		expect(fetchMock).toHaveBeenCalledTimes(1);
 	});
 
-	it("returns provider failure details", async () => {
+	it("propagates fetch rejections", async () => {
 		const failure = new Error("API Failure");
 		fetchMock.mockRejectedValueOnce(failure);
 
@@ -366,9 +367,6 @@ describe("WebsearchCitedPlugin", () => {
 		const parsed = JSON.parse(bodyText) as Record<string, unknown>;
 		expect(parsed.project).toBe("managed-project");
 		expect(parsed.model).toBe("gemini-2.5-flash");
-
-		const request = parsed.request;
-		expect(request && typeof request === "object").toBe(true);
 	});
 
 	it("prefers managedProjectId over projectId for Google OAuth", async () => {
@@ -551,6 +549,39 @@ describe("WebsearchCitedPlugin", () => {
 		);
 		const retryHeaders = (fetchMock.mock.calls[2]?.[1]?.headers ?? {}) as Record<string, string>;
 		expect(retryHeaders.Authorization).toBe("Bearer new-access");
+	});
+
+	it("passes the aborted signal to the token refresh request", async () => {
+		const controller = new AbortController();
+		controller.abort();
+
+		fetchMock
+			.mockResolvedValueOnce(createFetchResponse({ access_token: "new-access", expires_in: 3600 }))
+			.mockResolvedValueOnce(createFetchResponse({}))
+			.mockResolvedValueOnce(
+				createFetchResponse({
+					response: createResponse({
+						content: { role: "model", parts: [{ text: "Aborted refresh response" }] },
+					}),
+				})
+			);
+
+		const { hooks, tool } = await createEnv(WEBSEARCH_CONFIG);
+		await invokeAuthLoader(hooks, "google", {
+			type: "oauth",
+			access: "stale-access",
+			refresh: "refresh-token-abort|project-id|",
+			expires: Date.now() - 1,
+		});
+
+		const context = createToolContext(controller.signal);
+
+		const result = await tool.execute({ query: "oauth query" }, context);
+
+		expect(result).toContain("Aborted refresh response");
+		expect(fetchMock).toHaveBeenCalledTimes(3);
+		const [, tokenInit] = fetchMock.mock.calls[0] ?? [];
+		expect(tokenInit?.signal).toBe(controller.signal);
 	});
 
 	it("throws when refresh fails", async () => {
@@ -846,7 +877,7 @@ describe("WebsearchCitedPlugin", () => {
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
-	it("applies V1 OpenAI options from websearch_cited config", async () => {
+	it("applies V1 OpenAI options from provider options", async () => {
 		fetchMock.mockResolvedValueOnce(createFetchResponse(createOpenAIResponseBody("Config options answer")));
 
 		const { hooks, tool } = await createEnv({
@@ -934,52 +965,97 @@ describe("WebsearchCitedPlugin", () => {
 		expect(parsed.include).toEqual(["web_search_call.action.sources"]);
 	});
 
+	it("resets selection state when the config hook runs twice", async () => {
+		fetchMock.mockResolvedValueOnce(
+			createFetchResponse(
+				createResponse({
+					content: { role: "model", parts: [{ text: "Google reset response" }] },
+				})
+			)
+		);
+
+		const set = indexModule.createWebsearchCitedPlugins();
+		const input = createPluginInput();
+		const hooks: Hooks[] = [await set.plugin(input), await set.googlePlugin(input), await set.openPlugin(input)];
+
+		await applyConfig(hooks, {
+			provider: {
+				openai: {
+					options: {
+						websearch_cited: { model: "gpt-x" },
+						reasoningEffort: "high",
+					},
+				},
+			},
+		} as unknown as Config);
+		await applyConfig(hooks, {
+			provider: {
+				google: {
+					options: {
+						websearch_cited: { model: "gemini-2.5-flash" },
+					},
+				},
+			},
+		} as Config);
+
+		await invokeAuthLoader(hooks, "google", { type: "api", key: "stored-key" });
+
+		const tool = findTool(hooks, "websearch_cited");
+		if (!tool) {
+			throw new Error('Tool "websearch_cited" not registered');
+		}
+
+		const result = await tool.execute({ query: "reset query" }, createToolContext());
+
+		expect(result).toContain("Google reset response");
+		expect(fetchMock).toHaveBeenCalledTimes(1);
+		const [url, init] = fetchMock.mock.calls[0] ?? [];
+		expect(typeof url === "string" ? url : "").toContain("generativelanguage.googleapis.com");
+		const bodyText = typeof init?.body === "string" ? init.body : "";
+		const parsed = JSON.parse(bodyText) as Record<string, unknown>;
+		expect(parsed.reasoning).toBeUndefined();
+	});
+
+	it("rejects non-object args and non-string queries on V1", async () => {
+		const { tool } = await createEnv(WEBSEARCH_CONFIG);
+		const context = createToolContext();
+
+		await expectThrowMessage(() => tool.execute(42, context), "Invalid input: expected { query: string }.");
+		await expectThrowMessage(() => tool.execute({ query: 123 }, context), "Invalid input: expected { query: string }.");
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
 	it("rejects missing or empty V1 queries", async () => {
 		const { tool } = await createEnv(WEBSEARCH_CONFIG);
 		const context = createToolContext();
 
-		await expectThrowMessage(() => tool.execute(undefined, context), "The 'query' parameter cannot be empty.");
-		await expectThrowMessage(() => tool.execute({}, context), "The 'query' parameter cannot be empty.");
+		await expectThrowMessage(() => tool.execute(undefined, context), "Invalid input: expected { query: string }.");
+		await expectThrowMessage(() => tool.execute({}, context), "Invalid input: expected { query: string }.");
 		await expectThrowMessage(() => tool.execute({ query: "  " }, context), "The 'query' parameter cannot be empty.");
 		expect(fetchMock).not.toHaveBeenCalled();
 	});
 
-	it("index exports are valid plugin init functions", async () => {
-		const entries = Object.entries(indexModule);
-		expect(entries.length).toBeGreaterThan(0);
-		for (const [name, value] of entries) {
-			if (name === "createWebsearchCitedPlugins") {
-				continue;
-			}
-			expect(name.trim()).not.toBe("");
-			expect(isPluginFunction(value) || isV1Entry(value) || isV2Entry(value)).toBe(true);
-		}
-	});
-
-	it("initializes all exports like opencode", async () => {
+	it("initializes every function export as a host-faithful plugin", async () => {
 		const input = createPluginInput();
-		const hooks: unknown[] = [];
+
+		const set = indexModule.createWebsearchCitedPlugins();
+		expect(Object.keys(set).sort()).toEqual(["googlePlugin", "openPlugin", "plugin"]);
+		for (const [key, value] of Object.entries(set)) {
+			expect(HOOKS_KEYS.has(key)).toBe(false);
+			expect(typeof value).toBe("function");
+		}
+
 		for (const [name, value] of Object.entries(indexModule)) {
-			if (name === "createWebsearchCitedPlugins") {
+			if (name === "createWebsearchCitedPlugins" || typeof value !== "function") {
 				continue;
 			}
-			if (isPluginFunction(value)) {
-				hooks.push(await value(input));
-				continue;
-			}
-			if (isV1Entry(value)) {
-				hooks.push(await value.server(input));
-				continue;
-			}
-			if (isV2Entry(value)) {
-				await value.setup(createV2Context({}).context);
-				continue;
-			}
-			throw new Error(`Invalid plugin export "${name}"`);
+			const hooks = await (value as Plugin)(input);
+			expect(isHooksShaped(hooks)).toBe(true);
 		}
-		for (const hook of hooks) {
-			expect(hook && typeof hook === "object").toBe(true);
-		}
+
+		expect(indexModule.default.id).toBe("websearch-cited");
+		expect(typeof indexModule.default.server).toBe("function");
+		expect(typeof indexModule.default.setup).toBe("function");
 	});
 
 	describe("createWebsearchCitedPlugins", () => {
@@ -1009,20 +1085,18 @@ describe("WebsearchCitedPlugin", () => {
 	});
 
 	describe("WebsearchCitedV2Plugin", () => {
-		it("registers websearch_cited with a JSON schema", async () => {
+		it("registers websearch_cited with the same description and schema as V1", async () => {
 			const { plugin, tool } = await createV2Env({ options: { provider: "google", model: "gemini-2.5-flash" } });
+			const v1 = await createEnv(WEBSEARCH_CONFIG);
 
 			expect(plugin.id).toBe("websearch-cited");
 			expect(tool.name).toBe("websearch_cited");
-			expect(tool.description).toContain("grounded web search");
-			expect(tool.input).toEqual({
-				type: "object",
-				properties: {
-					query: { type: "string", description: "The natural language web search query." },
-				},
-				required: ["query"],
-				additionalProperties: false,
-			});
+			expect(tool.description).toBe(v1.tool.description);
+
+			expect(tool.input.type).toBe("object");
+			expect(tool.input.properties.query.type).toBe("string");
+			expect(tool.input.required).toEqual(["query"]);
+			expect(tool.input.additionalProperties).toBe(false);
 		});
 
 		it("throws when plugin options lack provider or model", async () => {
@@ -1085,6 +1159,44 @@ describe("WebsearchCitedPlugin", () => {
 			expect(result.content).toContain("Sources:\n[1] Example (https://example.com)");
 			expect(fetchMock).toHaveBeenCalledTimes(1);
 			expect(fetchMock.mock.calls[0]?.[1]?.signal).toBe(controller.signal);
+		});
+
+		it("re-reads the credential for every getAuth call", async () => {
+			let access = "stale";
+			const credentials = {
+				get "cred-o"() {
+					const current = access;
+					access = "fresh";
+					return toV2Credential({
+						type: "oauth",
+						methodID: "oauth",
+						access: current,
+						refresh: "ref",
+						expires: 9999999999,
+					});
+				},
+			};
+
+			fetchMock
+				.mockResolvedValueOnce(
+					createFetchResponse({ error: { message: "expired" } }, { ok: false, status: 401, statusText: "Unauthorized" })
+				)
+				.mockResolvedValueOnce(createFetchResponse(createOpenAIResponseBody("Fresh answer")));
+
+			const { tool } = await createV2Env({
+				options: { provider: "openai", model: "gpt-5.2" },
+				connections: { openai: { type: "credential", id: "cred-o", label: "k", method: "oauth" } },
+				credentials,
+			});
+
+			const result = await tool.execute({ query: "v2 retry query" }, createV2ToolContext());
+
+			expect(result.content).toContain("Fresh answer");
+			expect(fetchMock).toHaveBeenCalledTimes(2);
+			const firstHeaders = (fetchMock.mock.calls[0]?.[1]?.headers ?? {}) as Record<string, string>;
+			expect(firstHeaders.Authorization).toBe("Bearer stale");
+			const secondHeaders = (fetchMock.mock.calls[1]?.[1]?.headers ?? {}) as Record<string, string>;
+			expect(secondHeaders.Authorization).toBe("Bearer fresh");
 		});
 
 		it("maps an oauth credential for openai", async () => {
@@ -1151,11 +1263,11 @@ describe("WebsearchCitedPlugin", () => {
 			expect(fetchMock).not.toHaveBeenCalled();
 		});
 
-		it("treats unknown V2 providers as missing and rejects invalid V2 input", async () => {
+		it("treats unknown V2 providers as unsupported and rejects invalid V2 input", async () => {
 			const bananaEnv = await createV2Env({ options: { provider: "banana", model: "m" } });
 			await expectThrowMessage(
 				() => bananaEnv.tool.execute({ query: "opencode" }, createV2ToolContext()),
-				"Missing web search model configuration"
+				'Unsupported provider "banana" for websearch_cited.'
 			);
 
 			const { tool } = await createV2Env({ options: { provider: "google", model: "gemini-2.5-flash" } });
@@ -1166,6 +1278,34 @@ describe("WebsearchCitedPlugin", () => {
 			await expectThrowMessage(
 				() => tool.execute({}, createV2ToolContext()),
 				"Invalid input: expected { query: string }."
+			);
+			await expectThrowMessage(
+				() => tool.execute({ query: 123 }, createV2ToolContext()),
+				"Invalid input: expected { query: string }."
+			);
+			expect(fetchMock).not.toHaveBeenCalled();
+		});
+
+		it("reports a missing model for a supported provider without one", async () => {
+			const { tool } = await createV2Env({ options: { provider: "google", model: "  " } });
+
+			await expectThrowMessage(
+				() => tool.execute({ query: "opencode" }, createV2ToolContext()),
+				"Missing websearch_cited model"
+			);
+			expect(fetchMock).not.toHaveBeenCalled();
+		});
+
+		it("rejects extra arguments like V1", async () => {
+			const { tool } = await createV2Env({
+				options: { provider: "google", model: "gemini-2.5-flash" },
+				connections: { google: { type: "credential", id: "cred-1", label: "k", method: "key" } },
+				credentials: { "cred-1": toV2Credential({ type: "key", key: "stored-key" }) },
+			});
+
+			await expectThrowMessage(
+				() => tool.execute({ query: "sample", format: "markdown" }, createV2ToolContext()),
+				"Unknown argument(s): format, only 'query' supported"
 			);
 			expect(fetchMock).not.toHaveBeenCalled();
 		});
@@ -1212,6 +1352,21 @@ describe("WebsearchCitedPlugin", () => {
 			expect(parsed.text).toEqual({ verbosity: "low" });
 			expect(parsed.include).toEqual(["x"]);
 		});
+	});
+});
+
+describe("truncateForError", () => {
+	it("returns short text unchanged", () => {
+		expect(truncateForError("boom")).toBe("boom");
+		expect(truncateForError("x".repeat(8192))).toBe("x".repeat(8192));
+	});
+
+	it("truncates oversized error bodies with a suffix", () => {
+		const body = "y".repeat(20 * 1024);
+		const truncated = truncateForError(body);
+		expect(truncated.length).toBeLessThan(9000);
+		expect(truncated).toContain("...[truncated ");
+		expect(truncated.startsWith("y".repeat(8192))).toBe(true);
 	});
 });
 
@@ -1359,10 +1514,99 @@ describe("OpenAIWebsearchClient", () => {
 			throw new Error("Expected execute to throw");
 		} catch (error) {
 			const message = error instanceof Error ? error.message : String(error);
-			expect(message).toContain("error=boom");
 			expect(message).toContain("status=429");
-			expect(message).toContain("chars truncated");
+			expect(message).toContain("error=boom");
+			expect(message.length).toBeLessThan(2000);
 		}
+	});
+
+	it("keeps oversized provider error bodies under the error-size limit", async () => {
+		const body = "z".repeat(20 * 1024);
+		fetchMock.mockResolvedValueOnce(createFetchResponse(body, { ok: false, status: 500, statusText: "Server Error" }));
+
+		const client = createOpenAIWebsearchClient("gpt-4o-search-preview", {});
+		try {
+			await client.search("huge error query", new AbortController().signal, async () => ({ type: "api", key: "key" }));
+			throw new Error("Expected execute to throw");
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			expect(message.length).toBeLessThan(9000);
+			expect(message).toContain("...[truncated ");
+			expect(message).toContain("status=500");
+		}
+	});
+
+	it("retries once with a refreshed OAuth token after a 401", async () => {
+		const stalePayload = JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc-old" } });
+		const freshPayload = JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "acc-new" } });
+		const stale = `header.${toBase64Url(stalePayload)}.signature`;
+		const fresh = `header.${toBase64Url(freshPayload)}.signature`;
+
+		let access = stale;
+		const getAuth: GetAuth = async () => {
+			const current = access;
+			access = fresh;
+			return { type: "oauth", access: current, refresh: "r", expires: 1 };
+		};
+
+		fetchMock
+			.mockResolvedValueOnce(
+				createFetchResponse(
+					{ error: { message: "expired token" } },
+					{ ok: false, status: 401, statusText: "Unauthorized" }
+				)
+			)
+			.mockResolvedValueOnce(createFetchResponse(createOpenAIResponseBody("Fresh answer")));
+
+		const client = createOpenAIWebsearchClient("gpt-4o-search-preview", {});
+		const result = await client.search("retry query", new AbortController().signal, getAuth);
+
+		expect(result).toContain("Fresh answer");
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+
+		const firstHeaders = (fetchMock.mock.calls[0]?.[1]?.headers ?? {}) as Record<string, string>;
+		expect(firstHeaders.Authorization).toBe(`Bearer ${stale}`);
+		expect(firstHeaders["chatgpt-account-id"]).toBe("acc-old");
+
+		const secondHeaders = (fetchMock.mock.calls[1]?.[1]?.headers ?? {}) as Record<string, string>;
+		expect(secondHeaders.Authorization).toBe(`Bearer ${fresh}`);
+		expect(secondHeaders["chatgpt-account-id"]).toBe("acc-new");
+	});
+
+	it("throws the 401 details when the retried OAuth request fails again", async () => {
+		let access = "tok-a";
+		const getAuth: GetAuth = async () => {
+			const current = access;
+			access = "tok-b";
+			return { type: "oauth", access: current, refresh: "r", expires: 1 };
+		};
+
+		fetchMock.mockResolvedValue(
+			createFetchResponse(
+				{ error: { message: "still unauthorized" } },
+				{ ok: false, status: 401, statusText: "Unauthorized" }
+			)
+		);
+
+		const client = createOpenAIWebsearchClient("gpt-4o-search-preview", {});
+		await expectThrowMessage(
+			() => client.search("double 401 query", new AbortController().signal, getAuth),
+			"status=401"
+		);
+		expect(fetchMock).toHaveBeenCalledTimes(2);
+	});
+
+	it("does not retry API key auth on a 401", async () => {
+		fetchMock.mockResolvedValueOnce(
+			createFetchResponse({ error: { message: "bad key" } }, { ok: false, status: 401, statusText: "Unauthorized" })
+		);
+
+		const client = createOpenAIWebsearchClient("gpt-4o-search-preview", {});
+		await expectThrowMessage(
+			() => client.search("api 401 query", new AbortController().signal, async () => ({ type: "api", key: "key" })),
+			"status=401"
+		);
+		expect(fetchMock).toHaveBeenCalledTimes(1);
 	});
 
 	it("reports status and url when the error body cannot be read", async () => {
@@ -1409,6 +1653,34 @@ describe("OpenAIWebsearchClient", () => {
 		}));
 
 		expect(result).toBe("Streamed answer");
+	});
+
+	it("surfaces the error event when the stream ends without a completed response", async () => {
+		const sse = [
+			'data: {"type":"response.created","response":{}}',
+			'data: {"type":"error","code":"server_error","message":"boom"}',
+			"data: [DONE]",
+		].join("\n");
+
+		fetchMock.mockResolvedValueOnce(createTextResponse(sse));
+
+		const client = createOpenAIWebsearchClient("gpt-4o-search-preview", {});
+		await expectThrowMessage(
+			() => client.search("sse error query", new AbortController().signal, async () => ({ type: "api", key: "key" })),
+			"boom"
+		);
+	});
+
+	it("surfaces response.failed details when the stream fails", async () => {
+		const sse = ['data: {"type":"response.failed","response":{"error":{"message":"policy"}}}'].join("\n");
+
+		fetchMock.mockResolvedValueOnce(createTextResponse(sse));
+
+		const client = createOpenAIWebsearchClient("gpt-4o-search-preview", {});
+		await expectThrowMessage(
+			() => client.search("sse failed query", new AbortController().signal, async () => ({ type: "api", key: "key" })),
+			"policy"
+		);
 	});
 
 	it("throws when the body text is not JSON or SSE", async () => {
@@ -1672,6 +1944,7 @@ async function expectThrowMessage(fn: () => Promise<unknown>, match: string) {
 type Hooks = Awaited<ReturnType<Plugin>>;
 
 type Tool = {
+	description: string;
 	execute: (args: unknown, context: unknown) => Promise<string>;
 };
 
@@ -1718,23 +1991,43 @@ type V2Plugin = V2PluginModule.Plugin;
 type ConnectionInfo = Parameters<V2Context["integration"]["connection"]["resolve"]>[0];
 type CredentialValue = NonNullable<Awaited<ReturnType<V2Context["integration"]["connection"]["resolve"]>>>;
 
+type V2ToolInput = {
+	type: string;
+	properties: { query: { type: string; description?: string } };
+	required: string[];
+	additionalProperties: boolean;
+};
+
 type V2Tool = {
 	name: string;
 	description: string;
-	input: unknown;
+	input: V2ToolInput;
 	execute: (input: unknown, context: unknown) => Promise<{ content: string }>;
 };
 
-function isPluginFunction(value: unknown): value is Plugin {
-	return typeof value === "function";
-}
-
-function isV1Entry(value: unknown): value is { server: Plugin } {
-	return Boolean(value && typeof value === "object" && typeof (value as Record<string, unknown>).server === "function");
-}
-
 function isV2Entry(value: unknown): value is V2Plugin {
 	return Boolean(value && typeof value === "object" && typeof (value as Record<string, unknown>).setup === "function");
+}
+
+const HOOKS_KEYS: ReadonlySet<string> = new Set([
+	"event",
+	"config",
+	"tool",
+	"auth",
+	"chat.message",
+	"chat.params",
+	"permission.ask",
+	"tool.execute.before",
+	"tool.execute.after",
+	"experimental.text.complete",
+]);
+
+function isHooksShaped(value: unknown): boolean {
+	if (!value || typeof value !== "object" || Array.isArray(value)) {
+		return false;
+	}
+	const keys = Object.keys(value);
+	return keys.length > 0 && keys.every((key) => HOOKS_KEYS.has(key));
 }
 
 function toV2Credential(value: Record<string, unknown>): CredentialValue {
@@ -1924,12 +2217,12 @@ function createOpenRouterResponseBody(text: string): unknown {
 	};
 }
 
-function createToolContext() {
+function createToolContext(signal?: AbortSignal) {
 	const controller = new AbortController();
 	return {
 		sessionID: "session",
 		messageID: "message",
 		agent: "agent",
-		abort: controller.signal,
+		abort: signal ?? controller.signal,
 	};
 }

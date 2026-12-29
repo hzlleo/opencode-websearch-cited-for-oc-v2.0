@@ -1,4 +1,5 @@
 import type { Auth as ProviderAuth } from "@opencode-ai/sdk";
+import { truncateForError } from "./truncate.ts";
 import type { GetAuth, WebsearchClient } from "./types.ts";
 
 type OpenRouterPluginWeb = {
@@ -145,7 +146,7 @@ async function runOpenRouterWebSearch(options: {
 
 	if (!response.ok) {
 		const text = await response.text().catch(() => "");
-		const details = text.trim() !== "" ? ` | responseBody=${text}` : "";
+		const details = text.trim() !== "" ? ` | responseBody=${truncateForError(text)}` : "";
 		throw new Error(
 			`status=${response.status} | url=${OPENROUTER_RESPONSES_ENDPOINT} | requestBody=${JSON.stringify(body)}${details}`
 		);

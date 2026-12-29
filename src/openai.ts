@@ -1,5 +1,6 @@
 import type { Auth as ProviderAuth } from "@opencode-ai/sdk";
 import codexPrompt from "./codex_prompt.txt" with { type: "text" };
+import { truncateForError } from "./truncate.ts";
 import type { GetAuth, WebsearchClient } from "./types.ts";
 
 type OpenAIReasoningConfig = {
@@ -49,6 +50,7 @@ type OpenAIWebSearchOptions = {
 	query: string;
 	abortSignal: AbortSignal;
 	auth: ProviderAuth;
+	getAuth: GetAuth;
 	reasoningEffort?: string;
 	reasoningSummary?: string;
 	textVerbosity?: string;
@@ -129,6 +131,24 @@ function extractChatGPTAccountId(auth: ProviderAuth): string | undefined {
 	}
 }
 
+function buildRequestHeaders(auth: ProviderAuth, accessToken: string): Record<string, string> {
+	const headers: Record<string, string> = {
+		Authorization: `Bearer ${accessToken}`,
+		"Content-Type": "application/json",
+		"OpenAI-Beta": "responses=experimental",
+	};
+
+	if (auth.type === "oauth") {
+		const accountId = extractChatGPTAccountId(auth);
+		if (accountId) {
+			headers["chatgpt-account-id"] = accountId;
+		}
+		headers.originator = "codex_cli_rs";
+	}
+
+	return headers;
+}
+
 async function runOpenAIWebSearch(options: OpenAIWebSearchOptions): Promise<string> {
 	const normalizedModel = options.model.trim();
 	if (!normalizedModel) {
@@ -195,26 +215,25 @@ async function runOpenAIWebSearch(options: OpenAIWebSearchOptions): Promise<stri
 
 	const url = isOAuth ? "https://chatgpt.com/backend-api/codex/responses" : "https://api.openai.com/v1/responses";
 
-	const headers: Record<string, string> = {
-		Authorization: `Bearer ${accessToken}`,
-		"Content-Type": "application/json",
-		"OpenAI-Beta": "responses=experimental",
-	};
+	const sendRequest = (headers: Record<string, string>): Promise<Response> =>
+		fetch(url, {
+			method: "POST",
+			headers,
+			body: JSON.stringify(body),
+			signal: options.abortSignal,
+		});
 
-	if (isOAuth) {
-		const accountId = extractChatGPTAccountId(options.auth);
-		if (accountId) {
-			headers["chatgpt-account-id"] = accountId;
+	let response = await sendRequest(buildRequestHeaders(options.auth, accessToken));
+
+	if (!response.ok && response.status === 401 && isOAuth) {
+		const refreshed = await options.getAuth();
+		if (refreshed && refreshed.type === "oauth") {
+			const refreshedToken = getAccessToken(refreshed);
+			if (refreshedToken !== accessToken) {
+				response = await sendRequest(buildRequestHeaders(refreshed, refreshedToken));
+			}
 		}
-		headers.originator = "codex_cli_rs";
 	}
-
-	const response = await fetch(url, {
-		method: "POST",
-		headers,
-		body: JSON.stringify(body),
-		signal: options.abortSignal,
-	});
 
 	if (!response.ok) {
 		const message = await buildErrorDetails(response, url, body);
@@ -254,6 +273,7 @@ export function createOpenAIWebsearchClient(model: string, config: OpenAIWebsear
 				query: normalizedQuery,
 				abortSignal,
 				auth,
+				getAuth,
 				reasoningEffort: config.reasoningEffort,
 				reasoningSummary: config.reasoningSummary,
 				textVerbosity: config.textVerbosity,
@@ -350,7 +370,7 @@ async function buildErrorDetails(response: Response, url: string, body: OpenAIRe
 			parts.unshift(`error=${parsedMessage}`);
 		}
 
-		parts.push(`responseBody=${rawText}`);
+		parts.push(`responseBody=${truncateForError(rawText)}`);
 	}
 
 	return parts.join(" | ");
@@ -358,7 +378,12 @@ async function buildErrorDetails(response: Response, url: string, body: OpenAIRe
 
 type OpenAISseEvent = {
 	type?: string;
-	response?: object;
+	message?: unknown;
+	error?: { message?: unknown };
+	response?: {
+		error?: { message?: unknown };
+		incomplete_details?: { reason?: unknown };
+	};
 };
 
 async function readOpenAIResponsePayload(response: Response): Promise<unknown> {
@@ -383,8 +408,24 @@ async function readOpenAIResponsePayload(response: Response): Promise<unknown> {
 	throw new Error("Failed to parse JSON");
 }
 
+function extractSseFailureMessage(event: OpenAISseEvent): string | undefined {
+	const kind = event.type ?? "";
+	if (kind === "error") {
+		const message = event.message ?? event.error?.message;
+		return typeof message === "string" && message.trim() !== "" ? message : kind;
+	}
+	if (kind === "response.failed" || kind === "response.incomplete") {
+		const message = event.response?.error?.message ?? event.response?.incomplete_details?.reason;
+		return typeof message === "string" && message.trim() !== "" ? message : kind;
+	}
+	return undefined;
+}
+
 function extractOpenAIResponseFromSse(sseText: string): object | undefined {
 	const lines = sseText.split("\n");
+
+	let completed: object | undefined;
+	let failure: string | undefined;
 
 	for (const line of lines) {
 		if (!line.startsWith("data: ")) {
@@ -398,10 +439,19 @@ function extractOpenAIResponseFromSse(sseText: string): object | undefined {
 			const parsed = JSON.parse(payload) as OpenAISseEvent;
 			const kind = parsed.type ?? "";
 			if (kind === "response.done" || kind === "response.completed") {
-				return parsed.response;
+				completed = parsed.response;
+				continue;
+			}
+			const failureMessage = extractSseFailureMessage(parsed);
+			if (failureMessage !== undefined) {
+				failure = failureMessage;
 			}
 		} catch {}
 	}
 
-	return undefined;
+	if (!completed && failure !== undefined) {
+		throw new Error(`OpenAI stream failed: ${failure}`);
+	}
+
+	return completed;
 }

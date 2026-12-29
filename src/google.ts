@@ -1,4 +1,5 @@
 import type { Auth as ProviderAuth } from "@opencode-ai/sdk";
+import { truncateForError } from "./truncate.ts";
 import type { GetAuth, WebsearchClient } from "./types.ts";
 
 type GeminiChunkWeb = {
@@ -328,7 +329,7 @@ function cacheToken(refreshToken: string, accessToken: string, expiresAt?: numbe
 	}
 }
 
-async function requestToken(refreshToken: string): Promise<RefreshedToken> {
+async function requestToken(refreshToken: string, abortSignal: AbortSignal): Promise<RefreshedToken> {
 	const requestTime = Date.now();
 	const response = await fetch(OAUTH_TOKEN_ENDPOINT, {
 		method: "POST",
@@ -341,6 +342,7 @@ async function requestToken(refreshToken: string): Promise<RefreshedToken> {
 			client_id: ANTIGRAVITY_CLIENT_ID,
 			client_secret: ANTIGRAVITY_CLIENT_SECRET,
 		}),
+		signal: abortSignal,
 	});
 
 	if (!response.ok) {
@@ -365,8 +367,8 @@ async function requestToken(refreshToken: string): Promise<RefreshedToken> {
 	};
 }
 
-async function refreshAccessToken(refreshToken: string): Promise<RefreshedToken> {
-	const result = await requestToken(refreshToken);
+async function refreshAccessToken(refreshToken: string, abortSignal: AbortSignal): Promise<RefreshedToken> {
+	const result = await requestToken(refreshToken, abortSignal);
 	cacheToken(refreshToken, result.accessToken, result.expiresAt);
 	return result;
 }
@@ -593,7 +595,7 @@ function createGeminiOAuthWebSearchClient(authDetails: OAuthAuthDetails, model: 
 			let refreshedThisRequest = false;
 
 			if (accessTokenExpired(accessToken, expiresAt)) {
-				const refreshed = await refreshAccessToken(refreshToken);
+				const refreshed = await refreshAccessToken(refreshToken, abortSignal);
 				accessToken = refreshed.accessToken;
 				expiresAt = refreshed.expiresAt;
 				refreshedThisRequest = true;
@@ -628,10 +630,9 @@ function createGeminiOAuthWebSearchClient(authDetails: OAuthAuthDetails, model: 
 			}
 
 			tokenCache.delete(refreshToken);
-			const refreshed = await refreshAccessToken(refreshToken);
+			const refreshed = await refreshAccessToken(refreshToken, abortSignal);
 			accessToken = refreshed.accessToken;
 			expiresAt = refreshed.expiresAt;
-			refreshedThisRequest = true;
 			cacheToken(refreshToken, accessToken, expiresAt);
 
 			const retry = await requestGenerateContent(accessToken, effectiveProjectId, model, normalizedQuery, abortSignal);
@@ -685,7 +686,7 @@ async function readErrorMessage(response: Response): Promise<string | undefined>
 	try {
 		const text = await response.text();
 		const trimmed = text.trim();
-		return trimmed === "" ? undefined : trimmed;
+		return trimmed === "" ? undefined : truncateForError(trimmed);
 	} catch {
 		return undefined;
 	}
