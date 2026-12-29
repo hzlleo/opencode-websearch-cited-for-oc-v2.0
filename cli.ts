@@ -205,6 +205,9 @@ function getPluginsFromModule(mod: unknown): PluginInstance[] {
 
 	const plugins: PluginInstance[] = [];
 	for (const [name, value] of Object.entries(mod as Record<string, unknown>)) {
+		if (name === "default" || name === "createWebsearchCitedPlugins") {
+			continue;
+		}
 		if (typeof value !== "function") {
 			throw new Error(`Invalid plugin export "${name}"`);
 		}

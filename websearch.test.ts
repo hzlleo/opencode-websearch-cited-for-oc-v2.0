@@ -3,7 +3,11 @@ import type { Plugin as V2PluginModule } from "@opencode/plugin";
 import type { Plugin, PluginInput } from "@opencode-ai/plugin";
 import type { Config, Provider, Auth as ProviderAuth } from "@opencode-ai/sdk";
 
+import * as indexModule from "./index.ts";
 import { formatWebSearchResponse } from "./src/google.ts";
+import { createOpenAIWebsearchClient } from "./src/openai.ts";
+import { createOpenRouterWebsearchClient } from "./src/openrouter.ts";
+import type { GetAuth } from "./src/types.ts";
 
 const WEBSEARCH_CONFIG: Config = {
 	provider: {
@@ -16,8 +20,6 @@ const WEBSEARCH_CONFIG: Config = {
 		},
 	},
 };
-
-let importCounter = 0;
 
 type WebSearchGenerateContentResponse = Parameters<typeof formatWebSearchResponse>[0];
 
@@ -800,21 +802,172 @@ describe("WebsearchCitedPlugin", () => {
 		expect(typeof url === "string" ? url : "").toContain("/codex/responses");
 	});
 
+	it("rejects non-object websearch_cited configurations", async () => {
+		for (const cited of [[], "str"]) {
+			const { tool } = await createEnv({
+				provider: {
+					google: {
+						options: { websearch_cited: cited },
+					},
+				},
+			} as Config);
+			await expectThrowMessage(
+				() => tool.execute({ query: "opencode" }, createToolContext()),
+				'Invalid websearch_cited configuration for provider "google"'
+			);
+		}
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it("handles provider configs that yield no selection", async () => {
+		const emptyConfig = await createEnv({} as Config);
+		await expectThrowMessage(
+			() => emptyConfig.tool.execute({ query: "opencode" }, createToolContext()),
+			"Missing web search model configuration"
+		);
+
+		const nullProvider = await createEnv({ provider: { google: null } } as unknown as Config);
+		await expectThrowMessage(
+			() => nullProvider.tool.execute({ query: "opencode" }, createToolContext()),
+			"Missing web search model configuration"
+		);
+
+		const bananaProvider = await createEnv({
+			provider: {
+				banana: {
+					options: { websearch_cited: { model: "m" } },
+				},
+			},
+		} as Config);
+		await expectThrowMessage(
+			() => bananaProvider.tool.execute({ query: "opencode" }, createToolContext()),
+			'Unsupported provider "banana" for websearch_cited.'
+		);
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it("applies V1 OpenAI options from websearch_cited config", async () => {
+		fetchMock.mockResolvedValueOnce(createFetchResponse(createOpenAIResponseBody("Config options answer")));
+
+		const { hooks, tool } = await createEnv({
+			provider: {
+				openai: {
+					options: {
+						websearch_cited: {
+							model: "gpt-x",
+						},
+						reasoningEffort: " low ",
+						reasoningSummary: " auto ",
+						textVerbosity: "low",
+						store: true,
+						include: ["a", "", 7],
+					},
+				},
+			},
+		} as unknown as Config);
+
+		await invokeAuthLoader(hooks, "openai", { type: "api", key: "key" });
+		await tool.execute({ query: "options query" }, createToolContext());
+
+		const [, init] = fetchMock.mock.calls[0] ?? [];
+		const bodyText = typeof init?.body === "string" ? init.body : "";
+		const parsed = JSON.parse(bodyText) as Record<string, unknown>;
+		expect(parsed.reasoning).toEqual({ effort: "low", summary: "auto" });
+		expect(parsed.text).toEqual({ verbosity: "low" });
+		expect(parsed.include).toEqual(["a"]);
+		expect(parsed.store).toBe(false);
+	});
+
+	it("merges model-level OpenAI options over provider options", async () => {
+		fetchMock.mockResolvedValueOnce(createFetchResponse(createOpenAIResponseBody("Merged options answer")));
+
+		const { hooks, tool } = await createEnv({
+			provider: {
+				openai: {
+					options: {
+						websearch_cited: { model: "gpt-x" },
+						reasoningEffort: "high",
+					},
+					models: {
+						"gpt-x": {
+							options: {
+								reasoningEffort: "minimal",
+								textVerbosity: "low",
+							},
+						},
+					},
+				},
+			},
+		} as unknown as Config);
+
+		await invokeAuthLoader(hooks, "openai", { type: "api", key: "key" });
+		await tool.execute({ query: "merged query" }, createToolContext());
+
+		const [, init] = fetchMock.mock.calls[0] ?? [];
+		const bodyText = typeof init?.body === "string" ? init.body : "";
+		const parsed = JSON.parse(bodyText) as Record<string, unknown>;
+		expect(parsed.reasoning).toEqual({ effort: "minimal" });
+		expect(parsed.text).toEqual({ verbosity: "low" });
+	});
+
+	it("uses default OpenAI options when the provider config has none", async () => {
+		fetchMock.mockResolvedValueOnce(createFetchResponse(createOpenAIResponseBody("Minimal options answer")));
+
+		const { hooks, tool } = await createEnv({
+			provider: {
+				openai: {
+					options: {
+						websearch_cited: { model: "gpt-x" },
+					},
+				},
+			},
+		} as Config);
+
+		await invokeAuthLoader(hooks, "openai", { type: "api", key: "key" });
+		await tool.execute({ query: "minimal query" }, createToolContext());
+
+		const [, init] = fetchMock.mock.calls[0] ?? [];
+		const bodyText = typeof init?.body === "string" ? init.body : "";
+		const parsed = JSON.parse(bodyText) as Record<string, unknown>;
+		expect(parsed.reasoning).toBeUndefined();
+		expect(parsed.text).toBeUndefined();
+		expect(parsed.include).toEqual(["web_search_call.action.sources"]);
+	});
+
+	it("rejects missing or empty V1 queries", async () => {
+		const { tool } = await createEnv(WEBSEARCH_CONFIG);
+		const context = createToolContext();
+
+		try {
+			await tool.execute(undefined, context);
+			throw new Error("Expected execute to throw");
+		} catch (error) {
+			expect(error).toBeInstanceOf(TypeError);
+		}
+		await expectThrowMessage(() => tool.execute({}, context), "The 'query' parameter cannot be empty.");
+		await expectThrowMessage(() => tool.execute({ query: "  " }, context), "The 'query' parameter cannot be empty.");
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
 	it("index exports are valid plugin init functions", async () => {
-		const mod = await importIndexModule();
-		const entries = Object.entries(mod);
+		const entries = Object.entries(indexModule);
 		expect(entries.length).toBeGreaterThan(0);
 		for (const [name, value] of entries) {
+			if (name === "createWebsearchCitedPlugins") {
+				continue;
+			}
 			expect(name.trim()).not.toBe("");
 			expect(isPluginFunction(value) || isV1Entry(value) || isV2Entry(value)).toBe(true);
 		}
 	});
 
 	it("initializes all exports like opencode", async () => {
-		const mod = await importIndexModule();
 		const input = createPluginInput();
 		const hooks: unknown[] = [];
-		for (const [name, value] of Object.entries(mod)) {
+		for (const [name, value] of Object.entries(indexModule)) {
+			if (name === "createWebsearchCitedPlugins") {
+				continue;
+			}
 			if (isPluginFunction(value)) {
 				hooks.push(await value(input));
 				continue;
@@ -832,6 +985,32 @@ describe("WebsearchCitedPlugin", () => {
 		for (const hook of hooks) {
 			expect(hook && typeof hook === "object").toBe(true);
 		}
+	});
+
+	describe("createWebsearchCitedPlugins", () => {
+		it("returns a plugin set whose auth registries are independent per call", async () => {
+			const setA = indexModule.createWebsearchCitedPlugins();
+			const setB = indexModule.createWebsearchCitedPlugins();
+
+			expect(typeof setA.plugin).toBe("function");
+			expect(typeof setA.googlePlugin).toBe("function");
+			expect(typeof setA.openPlugin).toBe("function");
+
+			const hooksA: Hooks[] = [await setA.googlePlugin(createPluginInput())];
+			await invokeAuthLoader(hooksA, "google", { type: "api", key: "key-a" });
+
+			const hooksB: Hooks[] = [await setB.plugin(createPluginInput())];
+			await applyConfig(hooksB, WEBSEARCH_CONFIG);
+			const tool = findTool(hooksB, "websearch_cited");
+			if (!tool) {
+				throw new Error('Tool "websearch_cited" not registered');
+			}
+
+			await expectThrowMessage(
+				() => tool.execute({ query: "opencode" }, createToolContext()),
+				'Missing auth for provider "google"'
+			);
+		});
 	});
 
 	describe("WebsearchCitedV2Plugin", () => {
@@ -966,6 +1145,520 @@ describe("WebsearchCitedPlugin", () => {
 			);
 			expect(fetchMock).not.toHaveBeenCalled();
 		});
+
+		it("ignores non-object V2 options", async () => {
+			const { tool } = await createV2Env({ options: ["x"] as unknown as Record<string, unknown> });
+
+			await expectThrowMessage(
+				() => tool.execute({ query: "opencode" }, createV2ToolContext()),
+				"Missing web search model configuration"
+			);
+			expect(fetchMock).not.toHaveBeenCalled();
+		});
+
+		it("treats unknown V2 providers as missing and rejects invalid V2 input", async () => {
+			const bananaEnv = await createV2Env({ options: { provider: "banana", model: "m" } });
+			await expectThrowMessage(
+				() => bananaEnv.tool.execute({ query: "opencode" }, createV2ToolContext()),
+				"Missing web search model configuration"
+			);
+
+			const { tool } = await createV2Env({ options: { provider: "google", model: "gemini-2.5-flash" } });
+			await expectThrowMessage(
+				() => tool.execute("nope", createV2ToolContext()),
+				"Invalid input: expected { query: string }."
+			);
+			await expectThrowMessage(
+				() => tool.execute({}, createV2ToolContext()),
+				"Invalid input: expected { query: string }."
+			);
+			expect(fetchMock).not.toHaveBeenCalled();
+		});
+
+		it("performs an OpenRouter search with a key credential", async () => {
+			fetchMock.mockResolvedValueOnce(createFetchResponse(createOpenRouterResponseBody("Router answer")));
+
+			const { tool } = await createV2Env({
+				options: { provider: "openrouter", model: "x-ai/grok-4.1-fast" },
+				connections: { openrouter: { type: "credential", id: "cred-r", label: "k", method: "key" } },
+				credentials: { "cred-r": toV2Credential({ type: "key", key: "router-key" }) },
+			});
+
+			const result = await tool.execute({ query: "router query" }, createV2ToolContext());
+
+			expect(result.content).toContain("Router answer");
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+			const headers = (fetchMock.mock.calls[0]?.[1]?.headers ?? {}) as Record<string, string>;
+			expect(headers.Authorization).toBe("Bearer router-key");
+		});
+
+		it("applies V2 openai options to the request body", async () => {
+			fetchMock.mockResolvedValueOnce(createFetchResponse(createOpenAIResponseBody("V2 options answer")));
+
+			const { tool } = await createV2Env({
+				options: { provider: "openai", model: "gpt-5.2", openai: { textVerbosity: "low", include: ["  ", "x"] } },
+				connections: { openai: { type: "credential", id: "cred-o", label: "k", method: "oauth" } },
+				credentials: {
+					"cred-o": toV2Credential({
+						type: "oauth",
+						methodID: "oauth",
+						access: "acc",
+						refresh: "ref",
+						expires: 9999999999,
+					}),
+				},
+			});
+
+			await tool.execute({ query: "v2 options query" }, createV2ToolContext());
+
+			const [, init] = fetchMock.mock.calls[0] ?? [];
+			const bodyText = typeof init?.body === "string" ? init.body : "";
+			const parsed = JSON.parse(bodyText) as Record<string, unknown>;
+			expect(parsed.text).toEqual({ verbosity: "low" });
+			expect(parsed.include).toEqual(["x"]);
+		});
+	});
+});
+
+describe("OpenAIWebsearchClient", () => {
+	let fetchMock: ReturnType<typeof vi.spyOn<typeof globalThis, "fetch">>;
+
+	beforeEach(() => {
+		fetchMock = vi.spyOn(globalThis, "fetch");
+		fetchMock.mockRejectedValue(new Error("fetch mock not configured"));
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it("throws when OAuth access token is blank", async () => {
+		const client = createOpenAIWebsearchClient("gpt-4o-search-preview", {});
+
+		await expectThrowMessage(
+			() =>
+				client.search("query", new AbortController().signal, async () => ({
+					type: "oauth",
+					access: "  ",
+					refresh: "r",
+					expires: 1,
+				})),
+			"Missing OpenAI OAuth access token"
+		);
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it("throws when API key is blank", async () => {
+		const client = createOpenAIWebsearchClient("gpt-4o-search-preview", {});
+
+		await expectThrowMessage(
+			() => client.search("query", new AbortController().signal, async () => ({ type: "api", key: "  " })),
+			"Missing OpenAI API key"
+		);
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it("uses the wellknown token as bearer and throws when it is blank", async () => {
+		const client = createOpenAIWebsearchClient("gpt-4o-search-preview", {});
+
+		await expectThrowMessage(
+			() =>
+				client.search("query", new AbortController().signal, async () => ({
+					type: "wellknown",
+					key: "k",
+					token: "  ",
+				})),
+			"Missing OpenAI token"
+		);
+		expect(fetchMock).not.toHaveBeenCalled();
+
+		fetchMock.mockResolvedValueOnce(createFetchResponse(createOpenAIResponseBody("Wellknown answer")));
+
+		const result = await client.search("query", new AbortController().signal, async () => ({
+			type: "wellknown",
+			key: "k",
+			token: "tok",
+		}));
+
+		expect(result).toContain("Wellknown answer");
+		const headers = (fetchMock.mock.calls[0]?.[1]?.headers ?? {}) as Record<string, string>;
+		expect(headers.Authorization).toBe("Bearer tok");
+	});
+
+	it("extracts the trimmed chatgpt account id from an OAuth access JWT", async () => {
+		fetchMock.mockResolvedValueOnce(createFetchResponse(createOpenAIResponseBody("JWT answer")));
+
+		const payload = JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "  acc-123  " } });
+		const access = `header.${toBase64Url(payload)}.signature`;
+
+		const client = createOpenAIWebsearchClient("gpt-4o-search-preview", {});
+		await client.search("jwt query", new AbortController().signal, async () => ({
+			type: "oauth",
+			access,
+			refresh: "r",
+			expires: 1,
+		}));
+
+		const [url, init] = fetchMock.mock.calls[0] ?? [];
+		expect(typeof url === "string" ? url : "").toContain("https://chatgpt.com/backend-api/codex/responses");
+		const headers = (init?.headers ?? {}) as Record<string, string>;
+		expect(headers["chatgpt-account-id"]).toBe("acc-123");
+		expect(headers.originator).toBe("codex_cli_rs");
+	});
+
+	it("ignores malformed or missing account id claims", async () => {
+		const claims = [
+			"abc",
+			"a..b",
+			`header.${toBase64Url("null")}.signature`,
+			`header.${toBase64Url("{}")}.signature`,
+			`header.${toBase64Url(JSON.stringify({ "https://api.openai.com/auth": {} }))}.signature`,
+			`header.${toBase64Url(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "   " } }))}.signature`,
+			"a.!!!.b",
+		];
+
+		fetchMock.mockResolvedValue(createFetchResponse(createOpenAIResponseBody("ok")));
+
+		const client = createOpenAIWebsearchClient("gpt-4o-search-preview", {});
+		for (const access of claims) {
+			fetchMock.mockClear();
+			await client.search("claim query", new AbortController().signal, async () => ({
+				type: "oauth",
+				access,
+				refresh: "r",
+				expires: 1,
+			}));
+
+			const headers = (fetchMock.mock.calls[0]?.[1]?.headers ?? {}) as Record<string, string>;
+			expect(headers["chatgpt-account-id"]).toBeUndefined();
+			expect(headers.originator).toBe("codex_cli_rs");
+		}
+	});
+
+	it("applies textVerbosity and filters include entries in the request body", async () => {
+		fetchMock.mockResolvedValueOnce(createFetchResponse(createOpenAIResponseBody("Options answer")));
+
+		const client = createOpenAIWebsearchClient("gpt-4o-search-preview", { textVerbosity: "low", include: ["  ", "x"] });
+		await client.search("options query", new AbortController().signal, async () => ({ type: "api", key: "key" }));
+
+		const [, init] = fetchMock.mock.calls[0] ?? [];
+		const bodyText = typeof init?.body === "string" ? init.body : "";
+		const parsed = JSON.parse(bodyText) as Record<string, unknown>;
+		expect(parsed.text).toEqual({ verbosity: "low" });
+		expect(parsed.include).toEqual(["x"]);
+	});
+
+	it("includes the parsed error message with a truncated request body on non-OK responses", async () => {
+		fetchMock.mockResolvedValueOnce(
+			createFetchResponse({ error: { message: "boom" } }, { ok: false, status: 429, statusText: "Too Many Requests" })
+		);
+
+		const client = createOpenAIWebsearchClient("gpt-4o-search-preview", {});
+		try {
+			await client.search("error query", new AbortController().signal, async () => ({
+				type: "oauth",
+				access: "acc",
+				refresh: "r",
+				expires: 1,
+			}));
+			throw new Error("Expected execute to throw");
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			expect(message).toContain("error=boom");
+			expect(message).toContain("status=429");
+			expect(message).toContain("chars truncated");
+		}
+	});
+
+	it("reports status and url when the error body cannot be read", async () => {
+		fetchMock.mockResolvedValueOnce({
+			ok: false,
+			status: 500,
+			statusText: "Server Error",
+			headers: new Headers(),
+			text: async () => {
+				throw new Error("read failed");
+			},
+			json: async () => {
+				throw new Error("read failed");
+			},
+		} as unknown as Response);
+
+		const client = createOpenAIWebsearchClient("gpt-4o-search-preview", {});
+		try {
+			await client.search("unreadable query", new AbortController().signal, async () => ({ type: "api", key: "key" }));
+			throw new Error("Expected execute to throw");
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			expect(message).toContain("status=500");
+			expect(message).toContain("url=https://api.openai.com/v1/responses");
+			expect(message).not.toContain("responseBody=");
+		}
+	});
+
+	it("parses SSE responses", async () => {
+		const sse = [
+			'data: {"type":"response.created","response":{}}',
+			'data: {"type":"response.completed","response":{"output":[{"type":"message","content":[{"type":"output_text","text":"Streamed answer"}]}]}}',
+			"data: [DONE]",
+			"event: junk",
+			"data: {not json",
+		].join("\n");
+
+		fetchMock.mockResolvedValueOnce(createTextResponse(sse));
+
+		const client = createOpenAIWebsearchClient("gpt-4o-search-preview", {});
+		const result = await client.search("sse query", new AbortController().signal, async () => ({
+			type: "api",
+			key: "key",
+		}));
+
+		expect(result).toBe("Streamed answer");
+	});
+
+	it("throws when the body text is not JSON or SSE", async () => {
+		fetchMock.mockResolvedValueOnce(createTextResponse("{not json"));
+
+		const client = createOpenAIWebsearchClient("gpt-4o-search-preview", {});
+		await expectThrowMessage(
+			() => client.search("garbage query", new AbortController().signal, async () => ({ type: "api", key: "key" })),
+			"Failed to parse JSON"
+		);
+	});
+
+	it("returns the fallback message for an empty body", async () => {
+		fetchMock.mockResolvedValueOnce(createTextResponse(""));
+
+		const client = createOpenAIWebsearchClient("gpt-4o-search-preview", {});
+		const result = await client.search("empty query", new AbortController().signal, async () => ({
+			type: "api",
+			key: "key",
+		}));
+
+		expect(result).toBe('Web search completed for "empty query", but no results were returned.');
+	});
+
+	it("concatenates plain string and value-wrapped output text parts", async () => {
+		fetchMock.mockResolvedValueOnce(
+			createFetchResponse({
+				output: [
+					{
+						role: "assistant",
+						content: [
+							{ type: "output_text", text: "A" },
+							{ type: "output_text", text: { value: "B" } },
+						],
+					},
+				],
+			})
+		);
+
+		const client = createOpenAIWebsearchClient("gpt-4o-search-preview", {});
+		const result = await client.search("parts query", new AbortController().signal, async () => ({
+			type: "api",
+			key: "key",
+		}));
+
+		expect(result).toBe("AB");
+	});
+
+	it("validates model, query, and auth", async () => {
+		await expectThrowMessage(async () => createOpenAIWebsearchClient("  ", {}), "Invalid OpenAI web search model");
+
+		const client = createOpenAIWebsearchClient("gpt-4o-search-preview", {});
+		const signal = new AbortController().signal;
+		await expectThrowMessage(
+			() => client.search("   ", signal, async () => ({ type: "api", key: "key" })),
+			"Query must not be empty"
+		);
+		await expectThrowMessage(
+			() => client.search("query", signal, async () => undefined),
+			'Missing auth for provider "openai"'
+		);
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it("forwards the abort signal and propagates abort rejections", async () => {
+		const controller = new AbortController();
+		fetchMock.mockResolvedValueOnce(createFetchResponse(createOpenAIResponseBody("Abort answer")));
+
+		const client = createOpenAIWebsearchClient("gpt-4o-search-preview", {});
+		await client.search("abort query", controller.signal, async () => ({ type: "api", key: "key" }));
+
+		expect(fetchMock.mock.calls[0]?.[1]?.signal).toBe(controller.signal);
+
+		const abortError = new Error("The operation was aborted");
+		abortError.name = "AbortError";
+		fetchMock.mockRejectedValueOnce(abortError);
+
+		try {
+			await client.search("abort query", controller.signal, async () => ({ type: "api", key: "key" }));
+			throw new Error("Expected execute to throw");
+		} catch (error) {
+			expect(error).toBe(abortError);
+		}
+	});
+});
+
+describe("OpenRouterWebsearchClient", () => {
+	let fetchMock: ReturnType<typeof vi.spyOn<typeof globalThis, "fetch">>;
+
+	beforeEach(() => {
+		fetchMock = vi.spyOn(globalThis, "fetch");
+		fetchMock.mockRejectedValue(new Error("fetch mock not configured"));
+	});
+
+	afterEach(() => {
+		vi.restoreAllMocks();
+	});
+
+	it("throws when auth is not an API key", async () => {
+		const client = createOpenRouterWebsearchClient("openrouter/auto");
+
+		await expectThrowMessage(
+			() =>
+				client.search("query", new AbortController().signal, async () => ({
+					type: "oauth",
+					access: "acc",
+					refresh: "r",
+					expires: 1,
+				})),
+			"OpenRouter only supports API key authentication"
+		);
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it("throws when API key is blank", async () => {
+		const client = createOpenRouterWebsearchClient("openrouter/auto");
+
+		await expectThrowMessage(
+			() => client.search("query", new AbortController().signal, async () => ({ type: "api", key: "  " })),
+			"Missing OpenRouter API key"
+		);
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it("returns the fallback message when the payload has no usable text", async () => {
+		const client = createOpenRouterWebsearchClient("openrouter/auto");
+		const getAuth: GetAuth = async () => ({ type: "api", key: "key" });
+
+		fetchMock.mockResolvedValueOnce(createFetchResponse(null));
+		expect(await client.search("null query", new AbortController().signal, getAuth)).toBe(
+			'Web search completed for "null query", but no results were returned.'
+		);
+
+		fetchMock.mockResolvedValueOnce(createFetchResponse(42));
+		expect(await client.search("number query", new AbortController().signal, getAuth)).toBe(
+			'Web search completed for "number query", but no results were returned.'
+		);
+
+		fetchMock.mockResolvedValueOnce(createFetchResponse({ output_text: "   " }));
+		expect(await client.search("blank query", new AbortController().signal, getAuth)).toBe(
+			'Web search completed for "blank query", but no results were returned.'
+		);
+	});
+
+	it("walks the output array for message output_text parts", async () => {
+		const client = createOpenRouterWebsearchClient("openrouter/auto");
+		const getAuth: GetAuth = async () => ({ type: "api", key: "key" });
+
+		fetchMock.mockResolvedValueOnce(
+			createFetchResponse({
+				output: [{ type: "message", content: [{ type: "output_text", text: "A" }] }],
+			})
+		);
+		expect(await client.search("walk query", new AbortController().signal, getAuth)).toBe("A");
+
+		fetchMock.mockResolvedValueOnce(
+			createFetchResponse({
+				output: [
+					{ type: "reasoning", content: [{ type: "output_text", text: "ignored" }] },
+					{ type: "message", content: "not-an-array" },
+					{ type: "message", content: [{ type: "summary", text: "ignored" }] },
+					{ type: "message", content: [{ type: "output_text" }] },
+				],
+			})
+		);
+		expect(await client.search("invalid parts query", new AbortController().signal, getAuth)).toBe(
+			'Web search completed for "invalid parts query", but no results were returned.'
+		);
+	});
+
+	it("reports status, url, request, and response body on non-OK responses", async () => {
+		fetchMock.mockResolvedValueOnce(
+			createFetchResponse({ error: "payment required" }, { ok: false, status: 402, statusText: "Payment Required" })
+		);
+
+		const client = createOpenRouterWebsearchClient("openrouter/auto");
+		try {
+			await client.search("error query", new AbortController().signal, async () => ({ type: "api", key: "key" }));
+			throw new Error("Expected execute to throw");
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			expect(message).toContain("status=402");
+			expect(message).toContain("url=https://openrouter.ai/api/v1/responses");
+			expect(message).toContain("requestBody=");
+			expect(message).toContain("responseBody=");
+		}
+
+		fetchMock.mockResolvedValueOnce({
+			ok: false,
+			status: 402,
+			statusText: "Payment Required",
+			headers: new Headers(),
+			text: async () => {
+				throw new Error("read failed");
+			},
+			json: async () => {
+				throw new Error("read failed");
+			},
+		} as unknown as Response);
+
+		try {
+			await client.search("unreadable query", new AbortController().signal, async () => ({ type: "api", key: "key" }));
+			throw new Error("Expected execute to throw");
+		} catch (error) {
+			const message = error instanceof Error ? error.message : String(error);
+			expect(message).toContain("status=402");
+			expect(message).not.toContain("responseBody=");
+		}
+	});
+
+	it("validates model, query, and auth", async () => {
+		await expectThrowMessage(async () => createOpenRouterWebsearchClient("  "), "Invalid OpenRouter web search model");
+
+		const client = createOpenRouterWebsearchClient("openrouter/auto");
+		const signal = new AbortController().signal;
+		await expectThrowMessage(
+			() => client.search("   ", signal, async () => ({ type: "api", key: "key" })),
+			"Query must not be empty"
+		);
+		await expectThrowMessage(
+			() => client.search("query", signal, async () => undefined),
+			'Missing auth for provider "openrouter"'
+		);
+		expect(fetchMock).not.toHaveBeenCalled();
+	});
+
+	it("forwards the abort signal and propagates abort rejections", async () => {
+		const controller = new AbortController();
+		fetchMock.mockResolvedValueOnce(createFetchResponse({ output_text: "Router abort answer" }));
+
+		const client = createOpenRouterWebsearchClient("openrouter/auto");
+		await client.search("abort query", controller.signal, async () => ({ type: "api", key: "key" }));
+
+		expect(fetchMock.mock.calls[0]?.[1]?.signal).toBe(controller.signal);
+
+		const abortError = new Error("The operation was aborted");
+		abortError.name = "AbortError";
+		fetchMock.mockRejectedValueOnce(abortError);
+
+		try {
+			await client.search("abort query", controller.signal, async () => ({ type: "api", key: "key" }));
+			throw new Error("Expected execute to throw");
+		} catch (error) {
+			expect(error).toBe(abortError);
+		}
 	});
 });
 
@@ -999,40 +1692,13 @@ function createPluginInput(): PluginInput {
 	return {} as PluginInput;
 }
 
-async function importIndexModule(): Promise<Record<string, unknown>> {
-	importCounter += 1;
-	const mod = (await import(`./index?agent_test=${importCounter}`)) as unknown;
-	if (!mod || typeof mod !== "object") {
-		throw new Error("Invalid plugin module");
-	}
-	return mod as Record<string, unknown>;
-}
-
 async function createEnv(config?: Config): Promise<{ hooks: Hooks[]; tool: Tool }> {
-	const mod = await importIndexModule();
+	const set = indexModule.createWebsearchCitedPlugins();
 	const input = createPluginInput();
-	const hooks: Hooks[] = [];
-
-	if (isPluginFunction(mod.default)) {
-		hooks.push(await mod.default(input));
-	} else if (isV1Entry(mod.default)) {
-		hooks.push(await mod.default.server(input));
-	}
-
-	for (const name of ["WebsearchCitedGooglePlugin", "WebsearchCitedOpenAIPlugin"]) {
-		const value = mod[name];
-		if (isPluginFunction(value)) {
-			hooks.push(await value(input));
-		}
-	}
+	const hooks: Hooks[] = [await set.plugin(input), await set.googlePlugin(input), await set.openPlugin(input)];
 
 	if (config) {
-		for (const hook of hooks) {
-			const configHook = (hook as Record<string, unknown>).config;
-			if (typeof configHook === "function") {
-				await (configHook as (c: Config) => Promise<unknown>)(config);
-			}
-		}
+		await applyConfig(hooks, config);
 	}
 
 	const tool = findTool(hooks, "websearch_cited");
@@ -1041,6 +1707,15 @@ async function createEnv(config?: Config): Promise<{ hooks: Hooks[]; tool: Tool 
 	}
 
 	return { hooks, tool };
+}
+
+async function applyConfig(hooks: Hooks[], config: Config): Promise<void> {
+	for (const hook of hooks) {
+		const configHook = (hook as Record<string, unknown>).config;
+		if (typeof configHook === "function") {
+			await (configHook as (c: Config) => Promise<unknown>)(config);
+		}
+	}
 }
 
 type V2Context = V2PluginModule.Context;
@@ -1121,16 +1796,16 @@ function createV2Context(input: V2EnvInput): { context: V2Context; tools: Map<st
 
 async function createV2Env(input: V2EnvInput): Promise<{ plugin: V2Plugin; tool: V2Tool }> {
 	const { context, tools } = createV2Context(input);
-	const mod = await importIndexModule();
-	if (!isV2Entry(mod.default)) {
+	const v2Entry = indexModule.default;
+	if (!isV2Entry(v2Entry)) {
 		throw new Error("Default export has no V2 setup function");
 	}
-	await mod.default.setup(context);
+	await v2Entry.setup(context);
 	const tool = tools.get("websearch_cited");
 	if (!tool) {
 		throw new Error('Tool "websearch_cited" not registered');
 	}
-	return { plugin: mod.default, tool };
+	return { plugin: v2Entry, tool };
 }
 
 function createV2ToolContext(signal?: AbortSignal) {
@@ -1213,6 +1888,21 @@ function createFetchResponse(body: unknown, init?: Partial<Pick<Response, "ok" |
 		json: () => Promise.resolve(body),
 		text: () => Promise.resolve(JSON.stringify(body)),
 	} as Response;
+}
+
+function createTextResponse(text: string, init?: Partial<Pick<Response, "ok" | "status" | "statusText">>): Response {
+	return {
+		ok: init?.ok ?? true,
+		status: init?.status ?? 200,
+		statusText: init?.statusText ?? "OK",
+		headers: new Headers({ "content-type": "text/plain" }),
+		text: async () => text,
+		json: async () => JSON.parse(text),
+	} as Response;
+}
+
+function toBase64Url(value: string): string {
+	return Buffer.from(value, "utf8").toString("base64url");
 }
 
 function createOpenAIResponseBody(text: string): unknown {

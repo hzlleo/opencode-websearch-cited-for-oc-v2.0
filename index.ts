@@ -45,16 +45,6 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 	return Boolean(value && typeof value === "object" && !Array.isArray(value));
 }
 
-const authRegistry = new Map<string, GetAuth>();
-
-function registerGetAuth(providerID: string, getAuth: GetAuth): void {
-	authRegistry.set(providerID, getAuth);
-}
-
-function resolveGetAuth(providerID: string): GetAuth | undefined {
-	return authRegistry.get(providerID);
-}
-
 type SelectedWebsearchConfig = {
 	providerID: SelectedProviderID;
 	model: string;
@@ -184,139 +174,161 @@ function parseOpenAIOptions(providerConfig: unknown, model: string | undefined):
 	return parseOpenAIFields(merged);
 }
 
-const WebsearchCitedPlugin: Plugin = () => {
-	let selectedProvider: SelectedProviderID | undefined;
-	let selectedModel: string | undefined;
-	let openaiConfig: OpenAIWebsearchConfig = {};
-	let configError: string | undefined;
+export type WebsearchCitedPluginSet = { plugin: Plugin; googlePlugin: Plugin; openPlugin: Plugin };
 
-	return Promise.resolve({
-		auth: {
-			provider: OPENROUTER_PROVIDER_ID,
-			loader(getAuth) {
-				registerGetAuth(OPENROUTER_PROVIDER_ID, getAuth);
-				return Promise.resolve({});
-			},
-			methods: [
-				{
-					type: "api",
-					label: "OpenRouter API key",
+export function createWebsearchCitedPlugins(): WebsearchCitedPluginSet {
+	const authRegistry = new Map<string, GetAuth>();
+
+	function registerGetAuth(providerID: string, getAuth: GetAuth): void {
+		authRegistry.set(providerID, getAuth);
+	}
+
+	function resolveGetAuth(providerID: string): GetAuth | undefined {
+		return authRegistry.get(providerID);
+	}
+
+	const plugin: Plugin = () => {
+		let selectedProvider: SelectedProviderID | undefined;
+		let selectedModel: string | undefined;
+		let openaiConfig: OpenAIWebsearchConfig = {};
+		let configError: string | undefined;
+
+		return Promise.resolve({
+			auth: {
+				provider: OPENROUTER_PROVIDER_ID,
+				loader(getAuth) {
+					registerGetAuth(OPENROUTER_PROVIDER_ID, getAuth);
+					return Promise.resolve({});
 				},
-			],
-		},
-		config: (config) => {
-			const { selected, error } = findFirstWebsearchCitedConfig(config);
+				methods: [
+					{
+						type: "api",
+						label: "OpenRouter API key",
+					},
+				],
+			},
+			config: (config) => {
+				const { selected, error } = findFirstWebsearchCitedConfig(config);
 
-			selectedProvider = undefined;
-			selectedModel = undefined;
-			openaiConfig = {};
-			configError = error;
+				selectedProvider = undefined;
+				selectedModel = undefined;
+				openaiConfig = {};
+				configError = error;
 
-			if (selected) {
-				selectedProvider = selected.providerID;
-				selectedModel = selected.model;
-				if (selectedProvider === OPENAI_PROVIDER_ID) {
-					const openaiProvider = config.provider?.openai;
-					openaiConfig = parseOpenAIOptions(openaiProvider, selectedModel);
-				}
-			}
-
-			return Promise.resolve();
-		},
-		tool: {
-			websearch_cited: tool({
-				description: CITED_SEARCH_TOOL_DESCRIPTION,
-				args: WEBSEARCH_ARGS,
-				async execute(args, context) {
-					const argKeys = Object.keys(args ?? {});
-					const extraKeys = argKeys.filter((key) => !WEBSEARCH_ALLOWED_KEYS.has(key));
-					if (extraKeys.length > 0) {
-						throw new Error(
-							`Unknown argument(s): ${extraKeys.join(", ")}, only ${WEBSEARCH_ALLOWED_KEYS_DESCRIPTION} supported.`
-						);
-					}
-
-					const query = args.query?.trim();
-					if (!query) {
-						throw new Error("The 'query' parameter cannot be empty.");
-					}
-
-					if (configError) {
-						throw new Error(configError);
-					}
-
-					if (!selectedProvider || !selectedModel) {
-						throw new Error("Missing web search model configuration.");
-					}
-
+				if (selected) {
+					selectedProvider = selected.providerID;
+					selectedModel = selected.model;
 					if (selectedProvider === OPENAI_PROVIDER_ID) {
-						const getAuth = resolveGetAuth(OPENAI_PROVIDER_ID);
-						if (!getAuth) {
-							throw new Error('Missing auth for provider "openai". Authenticate via `opencode auth login`.');
+						const openaiProvider = config.provider?.openai;
+						openaiConfig = parseOpenAIOptions(openaiProvider, selectedModel);
+					}
+				}
+
+				return Promise.resolve();
+			},
+			tool: {
+				websearch_cited: tool({
+					description: CITED_SEARCH_TOOL_DESCRIPTION,
+					args: WEBSEARCH_ARGS,
+					async execute(args, context) {
+						const argKeys = Object.keys(args ?? {});
+						const extraKeys = argKeys.filter((key) => !WEBSEARCH_ALLOWED_KEYS.has(key));
+						if (extraKeys.length > 0) {
+							throw new Error(
+								`Unknown argument(s): ${extraKeys.join(", ")}, only ${WEBSEARCH_ALLOWED_KEYS_DESCRIPTION} supported.`
+							);
 						}
 
-						const client = createOpenAIWebsearchClient(selectedModel, openaiConfig);
-						return client.search(query, context.abort, getAuth);
-					}
-
-					if (selectedProvider === OPENROUTER_PROVIDER_ID) {
-						const getAuth = resolveGetAuth(OPENROUTER_PROVIDER_ID);
-						if (!getAuth) {
-							throw new Error('Missing auth for provider "openrouter". Authenticate via `opencode auth login`.');
+						const query = args.query?.trim();
+						if (!query) {
+							throw new Error("The 'query' parameter cannot be empty.");
 						}
 
-						const client = createOpenRouterWebsearchClient(selectedModel);
+						if (configError) {
+							throw new Error(configError);
+						}
+
+						if (!selectedProvider || !selectedModel) {
+							throw new Error("Missing web search model configuration.");
+						}
+
+						if (selectedProvider === OPENAI_PROVIDER_ID) {
+							const getAuth = resolveGetAuth(OPENAI_PROVIDER_ID);
+							if (!getAuth) {
+								throw new Error('Missing auth for provider "openai". Authenticate via `opencode auth login`.');
+							}
+
+							const client = createOpenAIWebsearchClient(selectedModel, openaiConfig);
+							return client.search(query, context.abort, getAuth);
+						}
+
+						if (selectedProvider === OPENROUTER_PROVIDER_ID) {
+							const getAuth = resolveGetAuth(OPENROUTER_PROVIDER_ID);
+							if (!getAuth) {
+								throw new Error('Missing auth for provider "openrouter". Authenticate via `opencode auth login`.');
+							}
+
+							const client = createOpenRouterWebsearchClient(selectedModel);
+							return client.search(query, context.abort, getAuth);
+						}
+
+						const getAuth = resolveGetAuth(GOOGLE_PROVIDER_ID);
+						if (!getAuth) {
+							throw new Error('Missing auth for provider "google". Authenticate via `opencode auth login`.');
+						}
+
+						const client = createGoogleWebsearchClient(selectedModel);
 						return client.search(query, context.abort, getAuth);
-					}
-
-					const getAuth = resolveGetAuth(GOOGLE_PROVIDER_ID);
-					if (!getAuth) {
-						throw new Error('Missing auth for provider "google". Authenticate via `opencode auth login`.');
-					}
-
-					const client = createGoogleWebsearchClient(selectedModel);
-					return client.search(query, context.abort, getAuth);
-				},
-			}),
-		},
-	});
-};
-
-export const WebsearchCitedGooglePlugin: Plugin = () => {
-	return Promise.resolve({
-		auth: {
-			provider: GOOGLE_PROVIDER_ID,
-			loader(getAuth) {
-				registerGetAuth(GOOGLE_PROVIDER_ID, getAuth);
-				return Promise.resolve({});
+					},
+				}),
 			},
-			methods: [
-				{
-					type: "api",
-					label: "Google API key",
-				},
-			],
-		},
-	});
-};
+		});
+	};
 
-export const WebsearchCitedOpenAIPlugin: Plugin = () => {
-	return Promise.resolve({
-		auth: {
-			provider: OPENAI_PROVIDER_ID,
-			loader(getAuth) {
-				registerGetAuth(OPENAI_PROVIDER_ID, getAuth);
-				return Promise.resolve({});
-			},
-			methods: [
-				{
-					type: "api",
-					label: "OpenAI API key",
+	const googlePlugin: Plugin = () => {
+		return Promise.resolve({
+			auth: {
+				provider: GOOGLE_PROVIDER_ID,
+				loader(getAuth) {
+					registerGetAuth(GOOGLE_PROVIDER_ID, getAuth);
+					return Promise.resolve({});
 				},
-			],
-		},
-	});
-};
+				methods: [
+					{
+						type: "api",
+						label: "Google API key",
+					},
+				],
+			},
+		});
+	};
+
+	const openPlugin: Plugin = () => {
+		return Promise.resolve({
+			auth: {
+				provider: OPENAI_PROVIDER_ID,
+				loader(getAuth) {
+					registerGetAuth(OPENAI_PROVIDER_ID, getAuth);
+					return Promise.resolve({});
+				},
+				methods: [
+					{
+						type: "api",
+						label: "OpenAI API key",
+					},
+				],
+			},
+		});
+	};
+
+	return { plugin, googlePlugin, openPlugin };
+}
+
+const defaultPlugins = createWebsearchCitedPlugins();
+
+export const WebsearchCitedPlugin: Plugin = defaultPlugins.plugin;
+export const WebsearchCitedGooglePlugin: Plugin = defaultPlugins.googlePlugin;
+export const WebsearchCitedOpenAIPlugin: Plugin = defaultPlugins.openPlugin;
 
 type V2PluginOptions = {
 	provider?: SelectedProviderID;
