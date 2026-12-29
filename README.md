@@ -30,7 +30,7 @@ Full example see [example_output.md](./example_output.md).
 
 Add `opencode-websearch-cited` to your `~/.config/opencode/opencode.json`.
 
-**IMPORTANT**: Put `opencode-websearch-cited` LAST in the `plugin` list to avoid impacting other plugins' auth process, and disable the plugin before start any auth process.
+**IMPORTANT**: Put `opencode-websearch-cited` LAST in the `plugin` list to avoid impacting other plugins' auth process, and disable the plugin before start any auth process. (V1 only)
 
 ```json
 {
@@ -48,6 +48,53 @@ As long as the plugin is enabled and the provider auth is configured, any OpenCo
 
 ---
 
+## OpenCode 2.x (V2)
+
+The same package works on both OpenCode 1.x and 2.x: V2 calls the plugin's `setup()` entrypoint, V1 (>= 1.18.29) calls `server()`.
+
+Install on V2:
+
+```bash
+opencode plugin add opencode-websearch-cited
+```
+
+or add it to your `opencode.json` / `opencode.jsonc`:
+
+```json
+{
+  "plugins": ["opencode-websearch-cited"]
+}
+```
+
+Configure on V2 via plugin options (V2 has no global config hook; plugin options are the supported path):
+
+```jsonc
+{
+  "plugins": [
+    {
+      "package": "opencode-websearch-cited",
+      "options": {
+        "provider": "openai",
+        "model": "gpt-5.2",
+        "openai": { "reasoningEffort": "low" }
+      }
+    }
+  ]
+}
+```
+
+- `provider` (required): one of `google | openai | openrouter`
+- `model` (required)
+- `openai` (optional): `reasoningEffort`, `reasoningSummary`, `textVerbosity`, `store`, `include`
+
+Credentials on V2 come from OpenCode integrations (`opencode auth login` / connect) and are read at call time; no extra auth plugins are needed.
+
+Dev note: on V2, a configured local path must name a directory whose entry is `index.ts` (e.g. `./plugins/websearch-cited/` containing `index.ts`), or you can drop the folder under `.opencode/plugins/`; a bare `file://.../index.ts` URL is V1-only.
+
+Verified against `@opencode/plugin` 2.7.0 (types) and OpenCode 2.6.7 (runtime, local-directory load).
+
+---
+
 ## Configure web search
 
 Log in with `opencode auth login` first.
@@ -56,7 +103,7 @@ For google support, this plugin is compatible with:
 - API Key via opencode auth, or
 - [opencode-antigravity-auth](https://github.com/NoeFabris/opencode-antigravity-auth.git)
 
-Set a `websearch_cited` model in your OpenCode config (required)
+Set a `websearch_cited` model in your OpenCode config (required, V1 only — on OpenCode 2.x use plugin options instead)
 
 ```json
 {

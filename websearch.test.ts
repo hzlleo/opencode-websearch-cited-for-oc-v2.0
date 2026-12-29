@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "bun:test";
+import type { Plugin as V2PluginModule } from "@opencode/plugin";
 import type { Plugin, PluginInput } from "@opencode-ai/plugin";
 import type { Config, Provider, Auth as ProviderAuth } from "@opencode-ai/sdk";
 
@@ -805,7 +806,7 @@ describe("WebsearchCitedPlugin", () => {
 		expect(entries.length).toBeGreaterThan(0);
 		for (const [name, value] of entries) {
 			expect(name.trim()).not.toBe("");
-			expect(typeof value).toBe("function");
+			expect(isPluginFunction(value) || isV1Entry(value) || isV2Entry(value)).toBe(true);
 		}
 	});
 
@@ -814,14 +815,157 @@ describe("WebsearchCitedPlugin", () => {
 		const input = createPluginInput();
 		const hooks: unknown[] = [];
 		for (const [name, value] of Object.entries(mod)) {
-			if (typeof value !== "function") {
-				throw new Error(`Invalid plugin export "${name}"`);
+			if (isPluginFunction(value)) {
+				hooks.push(await value(input));
+				continue;
 			}
-			hooks.push(await (value as Plugin)(input));
+			if (isV1Entry(value)) {
+				hooks.push(await value.server(input));
+				continue;
+			}
+			if (isV2Entry(value)) {
+				await value.setup(createV2Context({}).context);
+				continue;
+			}
+			throw new Error(`Invalid plugin export "${name}"`);
 		}
 		for (const hook of hooks) {
 			expect(hook && typeof hook === "object").toBe(true);
 		}
+	});
+
+	describe("WebsearchCitedV2Plugin", () => {
+		it("registers websearch_cited with a JSON schema", async () => {
+			const { plugin, tool } = await createV2Env({ options: { provider: "google", model: "gemini-2.5-flash" } });
+
+			expect(plugin.id).toBe("websearch-cited");
+			expect(tool.name).toBe("websearch_cited");
+			expect(tool.description).toContain("grounded web search");
+			expect(tool.input).toEqual({
+				type: "object",
+				properties: {
+					query: { type: "string", description: "The natural language web search query." },
+				},
+				required: ["query"],
+				additionalProperties: false,
+			});
+		});
+
+		it("throws when plugin options lack provider or model", async () => {
+			const { tool } = await createV2Env({});
+
+			await expectThrowMessage(
+				() => tool.execute({ query: "opencode" }, createV2ToolContext()),
+				"Missing web search model configuration"
+			);
+			expect(fetchMock).not.toHaveBeenCalled();
+		});
+
+		it("throws when provider has no active connection", async () => {
+			const { tool } = await createV2Env({ options: { provider: "google", model: "gemini-2.5-flash" } });
+
+			await expectThrowMessage(
+				() => tool.execute({ query: "opencode" }, createV2ToolContext()),
+				'Missing auth for provider "google"'
+			);
+			expect(fetchMock).not.toHaveBeenCalled();
+		});
+
+		it("throws when connection resolves to no credential", async () => {
+			const { tool } = await createV2Env({
+				options: { provider: "openrouter", model: "x-ai/grok-4.1-fast" },
+				connections: { openrouter: { type: "credential", id: "cred-1", label: "k", method: "key" } },
+				credentials: { "cred-1": undefined },
+			});
+
+			await expectThrowMessage(
+				() => tool.execute({ query: "opencode" }, createV2ToolContext()),
+				'Missing auth for provider "openrouter"'
+			);
+			expect(fetchMock).not.toHaveBeenCalled();
+		});
+
+		it("maps a key credential to an api key and forwards the abort signal", async () => {
+			fetchMock.mockResolvedValueOnce(
+				createFetchResponse(
+					createResponse({
+						content: { role: "model", parts: [{ text: "Search body" }] },
+						groundingMetadata: {
+							groundingChunks: [{ web: { title: "Example", uri: "https://example.com" } }],
+							groundingSupports: [{ segment: { startIndex: 0, endIndex: 6 }, groundingChunkIndices: [0] }],
+						},
+					})
+				)
+			);
+
+			const { tool } = await createV2Env({
+				options: { provider: "google", model: "gemini-2.5-flash" },
+				connections: { google: { type: "credential", id: "cred-1", label: "k", method: "key" } },
+				credentials: { "cred-1": toV2Credential({ type: "key", key: "stored-key" }) },
+			});
+
+			const controller = new AbortController();
+			const result = await tool.execute({ query: "sample" }, createV2ToolContext(controller.signal));
+
+			expect(result.content).toContain("Search");
+			expect(result.content).toContain("Sources:\n[1] Example (https://example.com)");
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+			expect(fetchMock.mock.calls[0]?.[1]?.signal).toBe(controller.signal);
+		});
+
+		it("maps an oauth credential for openai", async () => {
+			fetchMock.mockResolvedValueOnce(createFetchResponse(createOpenAIResponseBody("OpenAI answer")));
+
+			const { tool } = await createV2Env({
+				options: { provider: "openai", model: "gpt-5.2", openai: { reasoningEffort: "low" } },
+				connections: { openai: { type: "credential", id: "cred-o", label: "k", method: "oauth" } },
+				credentials: {
+					"cred-o": toV2Credential({
+						type: "oauth",
+						methodID: "oauth",
+						access: "acc",
+						refresh: "ref",
+						expires: 9999999999,
+					}),
+				},
+			});
+
+			const result = await tool.execute({ query: "sample" }, createV2ToolContext());
+
+			expect(result.content).toContain("OpenAI answer");
+			expect(fetchMock).toHaveBeenCalledTimes(1);
+			const [url, init] = fetchMock.mock.calls[0] ?? [];
+			expect(typeof url === "string" ? url : "").toContain("chatgpt.com/backend-api/codex/responses");
+			expect(typeof init?.body === "string" ? init.body : "").toContain('"effort":"low"');
+		});
+
+		it("rejects external credentials", async () => {
+			const { tool } = await createV2Env({
+				options: { provider: "google", model: "gemini-2.5-flash" },
+				connections: { google: { type: "credential", id: "cred-1", label: "k", method: "external" } },
+				credentials: { "cred-1": toV2Credential({ type: "external", methodID: "ext" }) },
+			});
+
+			await expectThrowMessage(
+				() => tool.execute({ query: "opencode" }, createV2ToolContext()),
+				'Unsupported credential type "external"'
+			);
+			expect(fetchMock).not.toHaveBeenCalled();
+		});
+
+		it("rejects an empty query", async () => {
+			const { tool } = await createV2Env({
+				options: { provider: "google", model: "gemini-2.5-flash" },
+				connections: { google: { type: "credential", id: "cred-1", label: "k", method: "key" } },
+				credentials: { "cred-1": toV2Credential({ type: "key", key: "stored-key" }) },
+			});
+
+			await expectThrowMessage(
+				() => tool.execute({ query: "   " }, createV2ToolContext()),
+				"The 'query' parameter cannot be empty."
+			);
+			expect(fetchMock).not.toHaveBeenCalled();
+		});
 	});
 });
 
@@ -869,11 +1013,17 @@ async function createEnv(config?: Config): Promise<{ hooks: Hooks[]; tool: Tool 
 	const input = createPluginInput();
 	const hooks: Hooks[] = [];
 
-	for (const [name, value] of Object.entries(mod)) {
-		if (typeof value !== "function") {
-			throw new Error(`Invalid plugin export "${name}"`);
+	if (isPluginFunction(mod.default)) {
+		hooks.push(await mod.default(input));
+	} else if (isV1Entry(mod.default)) {
+		hooks.push(await mod.default.server(input));
+	}
+
+	for (const name of ["WebsearchCitedGooglePlugin", "WebsearchCitedOpenAIPlugin"]) {
+		const value = mod[name];
+		if (isPluginFunction(value)) {
+			hooks.push(await value(input));
 		}
-		hooks.push(await (value as Plugin)(input));
 	}
 
 	if (config) {
@@ -891,6 +1041,108 @@ async function createEnv(config?: Config): Promise<{ hooks: Hooks[]; tool: Tool 
 	}
 
 	return { hooks, tool };
+}
+
+type V2Context = V2PluginModule.Context;
+type V2Plugin = V2PluginModule.Plugin;
+type ConnectionInfo = Parameters<V2Context["integration"]["connection"]["resolve"]>[0];
+type CredentialValue = NonNullable<Awaited<ReturnType<V2Context["integration"]["connection"]["resolve"]>>>;
+
+type V2Tool = {
+	name: string;
+	description: string;
+	input: unknown;
+	execute: (input: unknown, context: unknown) => Promise<{ content: string }>;
+};
+
+function isPluginFunction(value: unknown): value is Plugin {
+	return typeof value === "function";
+}
+
+function isV1Entry(value: unknown): value is { server: Plugin } {
+	return Boolean(value && typeof value === "object" && typeof (value as Record<string, unknown>).server === "function");
+}
+
+function isV2Entry(value: unknown): value is V2Plugin {
+	return Boolean(value && typeof value === "object" && typeof (value as Record<string, unknown>).setup === "function");
+}
+
+function toV2Credential(value: Record<string, unknown>): CredentialValue {
+	return value as CredentialValue;
+}
+
+type V2EnvInput = {
+	options?: Record<string, unknown>;
+	connections?: Record<string, ConnectionInfo | undefined>;
+	credentials?: Record<string, CredentialValue | undefined>;
+};
+
+type V2EditorStub = {
+	list: () => (V2Tool & { id: string })[];
+	get: () => undefined;
+	namespace: () => void;
+	update: () => void;
+	remove: () => void;
+	add: (tool: V2Tool) => void;
+};
+
+function createV2Context(input: V2EnvInput): { context: V2Context; tools: Map<string, V2Tool> } {
+	const tools = new Map<string, V2Tool>();
+	const editor: V2EditorStub = {
+		list: () => [],
+		get: () => undefined,
+		namespace: () => {},
+		update: () => {},
+		remove: () => {},
+		add: (tool: V2Tool) => {
+			tools.set(tool.name, tool);
+		},
+	};
+	const context = {
+		options: input.options ?? {},
+		tool: {
+			transform: async (cb: (editor: V2EditorStub) => void) => {
+				cb(editor);
+				return { dispose: async () => {} };
+			},
+		},
+		integration: {
+			connection: {
+				active: async (id: string) => input.connections?.[id],
+				resolve: async (connection: ConnectionInfo) => {
+					const credentialId = connection.type === "credential" ? connection.id : undefined;
+					return credentialId ? input.credentials?.[credentialId] : undefined;
+				},
+			},
+		},
+	} as unknown as V2Context;
+	return { context, tools };
+}
+
+async function createV2Env(input: V2EnvInput): Promise<{ plugin: V2Plugin; tool: V2Tool }> {
+	const { context, tools } = createV2Context(input);
+	const mod = await importIndexModule();
+	if (!isV2Entry(mod.default)) {
+		throw new Error("Default export has no V2 setup function");
+	}
+	await mod.default.setup(context);
+	const tool = tools.get("websearch_cited");
+	if (!tool) {
+		throw new Error('Tool "websearch_cited" not registered');
+	}
+	return { plugin: mod.default, tool };
+}
+
+function createV2ToolContext(signal?: AbortSignal) {
+	const controller = new AbortController();
+	return {
+		sessionID: "session",
+		messageID: "message",
+		agent: "agent",
+		id: "call",
+		signal: signal ?? controller.signal,
+		progress: async () => {},
+	};
 }
 
 function findAuthHook(hooks: Hooks[], providerID: string): Hooks | undefined {
