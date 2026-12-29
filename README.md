@@ -95,6 +95,26 @@ Verified against `@opencode/plugin` 2.7.0 (types) and OpenCode 2.6.7 (runtime, l
 
 ---
 
+## Development
+
+```bash
+# Install dependencies
+bun install
+
+# Lint + format (Biome) and typecheck (tsgo)
+bun run check
+
+# Run tests with coverage (every module must stay >= 80% lines and functions)
+bun run test
+```
+
+`bun run ci` runs everything CI runs (lint/typecheck without auto-fix, tests + gate, build).
+Releases are created automatically by pushing a tag `vX.Y.Z` that equals `package.json` `version`.
+
+`cli.ts` is a manual, unpackaged debugging harness for running a real query against your own `opencode.jsonc` / `auth.json` (`bun cli.ts --query "..."`). It is intentionally not published or tested.
+
+---
+
 ## Configure web search
 
 Log in with `opencode auth login` first.
@@ -140,7 +160,7 @@ If auth or model config is missing, `websearch_cited` throws an error and OpenCo
 
 ---
 
-## Development
+## Testing against a local checkout
 
 This repository uses Bun and TypeScript.
 
