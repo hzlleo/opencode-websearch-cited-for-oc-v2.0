@@ -3,18 +3,21 @@
  *
  * Bun 的测试覆盖率只支持一个全局阈值,无法对单个文件设限;而本仓库要求每个模块的
  * 行覆盖率和函数覆盖率都同时不低于 80%。该脚本解析 bun test 生成的 lcov 报告:
- * 校验所有预期模块是否出现在报告中、每个 SF 记录的行/函数覆盖率是否达标,
- * 并把结果写成 GitHub Step Summary 用的 markdown 表格;任一条件不满足即以非零码退出,
- * 让 CI 在任何单个模块覆盖率下滑时立即失败,而不是被全局平均数掩盖。
+ * 预期模块列表从文件系统自动发现(仓库根的 index.ts 加上 src 下递归的全部 .ts,
+ * 排除 *.d.ts 与 *.test.ts),从未被任何测试导入的新模块也会因缺席报告而让门禁失败;
+ * NO_RUNTIME_MODULES 显式排除纯类型模块 src/types.ts,它在构建时被整体擦除,永远不会
+ * 出现在 lcov 报告中。脚本随后校验所有预期模块是否出现在报告中、每个 SF 记录的行/函数
+ * 覆盖率是否达标,并把结果写成 GitHub Step Summary 用的 markdown 表格;任一条件不满足
+ * 即以非零码退出,让 CI 在任何单个模块覆盖率下滑时立即失败,而不是被全局平均数掩盖。
  */
-import { readFile, writeFile } from "node:fs/promises";
-import { dirname, resolve } from "node:path";
+import { readdir, readFile, writeFile } from "node:fs/promises";
+import { dirname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const scriptDir = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(scriptDir, "..");
 
-const EXPECTED_MODULES = ["index.ts", "src/openai.ts", "src/openrouter.ts", "src/google.ts"] as const;
+const NO_RUNTIME_MODULES: readonly string[] = ["src/types.ts"];
 
 interface LcovRecord {
 	path: string;
@@ -96,8 +99,23 @@ function matchesExpectedModule(recordPath: string, expected: string): boolean {
 	return recordPath === expected || recordPath.endsWith(`/${expected}`);
 }
 
-function findMissingModules(records: LcovRecord[]): string[] {
-	return EXPECTED_MODULES.filter((expected) => !records.some((record) => matchesExpectedModule(record.path, expected)));
+async function discoverModules(): Promise<string[]> {
+	const modules: string[] = [];
+	const rootEntries = await readdir(repoRoot);
+	if (rootEntries.includes("index.ts")) modules.push("index.ts");
+	const srcEntries = await readdir(resolve(repoRoot, "src"), { recursive: true });
+	for (const entry of srcEntries) {
+		const modulePath = `src/${entry.split(sep).join("/")}`;
+		if (!modulePath.endsWith(".ts")) continue;
+		if (modulePath.endsWith(".d.ts") || modulePath.endsWith(".test.ts")) continue;
+		if (NO_RUNTIME_MODULES.includes(modulePath)) continue;
+		modules.push(modulePath);
+	}
+	return modules.sort((a, b) => a.localeCompare(b));
+}
+
+function findMissingModules(records: LcovRecord[], expectedModules: readonly string[]): string[] {
+	return expectedModules.filter((expected) => !records.some((record) => matchesExpectedModule(record.path, expected)));
 }
 
 function findCoverageViolations(records: LcovRecord[], threshold: number): CoverageEntry[] {
@@ -177,6 +195,13 @@ function parseArgs(argv: string[]): GateArgs {
 
 const args = parseArgs(process.argv.slice(2));
 
+let expectedModules: readonly string[];
+try {
+	expectedModules = await discoverModules();
+} catch (error) {
+	fail(`module discovery failed under ${repoRoot}: ${error instanceof Error ? error.message : String(error)}`);
+}
+
 let content: string;
 try {
 	content = await readFile(args.lcov, "utf8");
@@ -185,7 +210,7 @@ try {
 }
 
 const records = parseLcov(content);
-const missingModules = findMissingModules(records);
+const missingModules = findMissingModules(records, expectedModules);
 if (missingModules.length > 0) {
 	for (const missing of missingModules) {
 		console.error(`coverage-gate: missing module in lcov report: ${missing}`);
