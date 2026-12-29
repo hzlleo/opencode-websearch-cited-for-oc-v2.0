@@ -25,8 +25,18 @@ This repository contains an OpenCode plugin that exposes a web search capability
 - Do not add comments in code, logs, or exceptions beyond what is strictly necessary
 - We must NEVER have type any anywhere, unless absolutely, positively necessary
 - If you are working with an external API, check node_modules for the type definitions as needed instead of assuming things
-- After any change of code, use `bun check` to pass `eslint` and `tsc`
+- After any change, run `bun run check` (Biome lint/format + tsgo) and `bun run ci` before pushing; CI scripts must never pass `--write` to Biome
+
+## Architecture
+
+- One default export serves both hosts: OpenCode 1.x calls `server()`, OpenCode 2.x calls `setup()`; keep both entries working
+- The 2.x code imports `@opencode/plugin` as types only; the SDK is an optional peer dependency and the bundle must carry no runtime import of it
+- The 1.x auth registry lives inside `createWebsearchCitedPlugins()`; never reintroduce module-level mutable state, because tests rely on fresh registries per factory call and Bun cannot merge coverage across module instances
+- `src/openai.ts`, `src/openrouter.ts` and `src/google.ts` talk to the providers directly; their internal guards that are shadowed by the factory or client guards are intentional, leave them
+- Releases are GitHub Releases only: push a `vX.Y.Z` tag equal to `package.json` `version`; nothing is published to npm
 
 ## Testing
 
-Use `bun test:agent` to run tests, this is specific for agents
+- `bun run test` runs the suite with coverage and the per-module gate in `scripts/coverage-gate.ts`; every module must stay at or above 80% lines and functions
+- `bun test:agent` is the agent-oriented runner (`AGENT=1 bun test --bail`); prefer `bun run test` when you need the gate
+- Tests are native async, construct every fixture explicitly, and share the helpers in `websearch.test.ts`
