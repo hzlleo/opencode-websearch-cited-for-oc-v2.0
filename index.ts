@@ -239,7 +239,7 @@ export function createWebsearchCitedPlugins(): WebsearchCitedPluginSet {
 							);
 						}
 
-						const query = args.query?.trim();
+						const query = args?.query?.trim();
 						if (!query) {
 							throw new Error("The 'query' parameter cannot be empty.");
 						}

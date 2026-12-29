@@ -938,12 +938,7 @@ describe("WebsearchCitedPlugin", () => {
 		const { tool } = await createEnv(WEBSEARCH_CONFIG);
 		const context = createToolContext();
 
-		try {
-			await tool.execute(undefined, context);
-			throw new Error("Expected execute to throw");
-		} catch (error) {
-			expect(error).toBeInstanceOf(TypeError);
-		}
+		await expectThrowMessage(() => tool.execute(undefined, context), "The 'query' parameter cannot be empty.");
 		await expectThrowMessage(() => tool.execute({}, context), "The 'query' parameter cannot be empty.");
 		await expectThrowMessage(() => tool.execute({ query: "  " }, context), "The 'query' parameter cannot be empty.");
 		expect(fetchMock).not.toHaveBeenCalled();
